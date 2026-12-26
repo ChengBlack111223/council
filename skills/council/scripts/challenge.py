@@ -67,6 +67,10 @@ def context_for(state, target):
     else:
         raise ValueError("The selected message is missing")
 
+    # Channel isolation: challenging a DM turn must never pull context from other channels.
+    if focus.get("channel"):
+        prior = [item for item in prior if item.get("channel") == focus["channel"]]
+
     # Use stable speaker letters even if the host and guest share the same model family.
     speakers = {}
     provider_labels = {}

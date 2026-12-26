@@ -186,13 +186,33 @@ A clean structured result does not prove the model is right. The log preserves c
 
 The free-form runner used by Ask and Back and forth also reports a last-line `VERDICT:`, as a convenience. It is never called an approval and nothing is built on it.
 
+## 3-Agent Staged Workflow & Roundtable (`dialogue.py`)
+
+Run `gemini`, `codex`, and `claude` directly from the command line. By default (`--workflow staged`), `dialogue.py` runs a **3-phase staged workflow**: read-only Phase 1 group discussion (writing `COUNCIL_PLAN.md` and a `council-handoff` plan via fenced blocks), an approval gate (`awaiting_approval`, or `--auto-handoff`), sequential private 1v1 Phase 2 handoff channels in the shared workspace, and a fresh cold read-only Phase 3 group review with the cumulative baseline-to-final diff. Pass `--workflow roundtable` for the legacy flat writable `#group` chat. See [skills/council/levels/peer-dialogue.md](skills/council/levels/peer-dialogue.md) for all flags, `handoff.json` edits, targeted Phase 3 fix rounds, and remote SSH forwarding tips.
+
+```bash
+# Default 3-phase staged workflow (pauses for approval after Phase 1)
+python skills/council/scripts/dialogue.py --workspace ./my-app --task "Implement retry logic with tests" --watch
+python skills/council/scripts/dialogue.py --resume <room-id> --approve
+
+# Isolated sibling worktree with locked handoff chain and --auto-handoff
+python skills/council/scripts/dialogue.py --worktree-from ./my-app --task "Refactor auth middleware" --handoffs gemini->codex:Design,codex->claude:Build --auto-handoff --watch
+
+# Legacy flat writable roundtable in #group
+python skills/council/scripts/dialogue.py --workflow roundtable --workspace ./my-app --task "Quick collaborative edit"
+
+# Dispatch targeted fix handoff after Phase 3 flags a defect
+python skills/council/scripts/dialogue.py --resume <room-id> --handoffs codex->claude --message "Handle empty input"
+```
+
 ## What is in the box
 
 | Path | What it is |
 |---|---|
 | [`skills/council/SKILL.md`](skills/council/SKILL.md) | The skill: the four levels, who gets called, the one-off Ask step by step |
-| [`skills/council/levels/`](skills/council/levels/loop.md) | Back and forth, Hand-off, and the Loop |
+| [`skills/council/levels/`](skills/council/levels/loop.md) | Back and forth, Hand-off, Loop, and [Peer Dialogue](skills/council/levels/peer-dialogue.md) |
 | [`skills/council/seats/`](skills/council/seats/gemini.md) | One card per family: limits, what a brief needs, what was verified |
+| [`skills/council/scripts/dialogue.py`](skills/council/scripts/dialogue.py) | Direct 2- or 3-agent round-robin orchestrator in a shared workspace |
 | [`skills/council/scripts/ask.py`](skills/council/scripts/ask.py) | Free-form runner: one brief to one guest, follow-up rounds, a folder of its own for builds |
 | [`skills/council/scripts/runner.py`](skills/council/scripts/runner.py) | Plan-bound runner: `review`, `build`, `inspect`, `check`, plus `seats` and `setup` |
 | [`skills/council/references/`](skills/council/references/runtime.md) | Commands, permission boundaries and compatibility for the plan-bound runner |

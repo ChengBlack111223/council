@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
 <title>Council Live</title>
 <style>
 @font-face{font-family:Hanken;src:url(/hanken400.woff2);font-weight:400}
@@ -19,26 +20,32 @@
 <symbol id="gemini" viewBox="0 0 24 24"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"/></symbol>
 </svg>
 <header>
- <div class="brand"><button id="roomsBtn" title="Rooms" aria-label="Rooms"></button><div class="wordmark">Council <span>Live</span></div></div>
+ <div class="brand"><button type="button" id="roomsBtn" title="Rooms" aria-label="Rooms"></button><div class="wordmark">Council <span>Live</span></div></div>
  <div class="topic"><h1 id="title">Council Live</h1><div id="mode"></div></div>
- <div class="tools"><span id="status" class="status">Connecting</span><button hidden id="stop">Stop</button><button hidden id="again" title="Replay this conversation" aria-label="Replay"></button><button id="appearance" popovertarget="reading" aria-label="Reading settings" title="Reading settings">Aa</button><button id="focus" title="Camera mode (F)" aria-label="Camera mode"></button></div>
+ <div class="tools"><span id="status" class="status">Connecting</span><button type="button" hidden id="stop">Stop</button><button type="button" hidden id="again" title="Replay this conversation" aria-label="Replay"></button><button type="button" id="appearance" popovertarget="reading" aria-label="Reading settings" title="Reading settings">Aa</button><button type="button" id="focus" title="Camera mode (F)" aria-label="Camera mode"></button></div>
 </header>
+<div id="workflowChrome" hidden>
+ <nav id="stagebar" aria-label="Workflow progress"></nav>
+ <div class="channels-wrap">
+  <div id="channels" class="channels" role="tablist" aria-label="Conversation channels"></div>
+ </div>
+</div>
 <main>
  <div id="feed" tabindex="0" aria-label="Conversation"><div id="chat" role="log" aria-live="polite"></div></div>
- <button hidden id="jump">Latest message ↓</button>
+ <button type="button" hidden id="jump">Latest message ↓</button>
 </main>
 <footer>
- <form id="composer" hidden><textarea rows="1" maxlength="20000" id="note" aria-label="Note to host" placeholder="Jump in with a note…"></textarea><button id="send" aria-label="Send note" title="Send note (Enter)" disabled></button></form>
+ <form id="composer" hidden><textarea rows="1" maxlength="20000" id="note" aria-label="Note to host" placeholder="Jump in with a note…"></textarea><button type="submit" id="send" aria-label="Send note" title="Send note (Enter)" disabled></button></form>
  <div id="hint" hidden></div>
  <div class="player" hidden id="player">
-  <button id="play"></button><button id="back" title="Previous message (←)" aria-label="Previous message"></button><button id="next" title="Next message (→)" aria-label="Next message"></button>
+  <button type="button" id="play"></button><button type="button" id="back" title="Previous message (←)" aria-label="Previous message"></button><button type="button" id="next" title="Next message (→)" aria-label="Next message"></button>
   <div class="track"><input id="seek" type="range" min="1" value="1" aria-label="Message"><span id="count"></span></div>
-  <button id="speed" title="Change speed">1×</button><button id="exitPlay" title="Leave playback" aria-label="Leave playback"></button>
+  <button type="button" id="speed" title="Change speed">1×</button><button type="button" id="exitPlay" title="Leave playback" aria-label="Leave playback"></button>
  </div>
  <div id="toast" role="status" hidden></div>
 </footer>
 <div id="reading" popover>
- <div class="group"><strong>Text size</strong><button id="smaller" aria-label="Smaller text" title="Smaller text (−)">−</button><button id="scale" title="Reset text size (0)">100%</button><button id="larger" aria-label="Larger text" title="Larger text (+)">+</button></div>
+ <div class="group"><strong>Text size</strong><button type="button" id="smaller" aria-label="Smaller text" title="Smaller text (−)">−</button><button type="button" id="scale" title="Reset text size (0)">100%</button><button type="button" id="larger" aria-label="Larger text" title="Larger text (+)">+</button></div>
  <label for="theme">Background</label>
  <select id="theme" title="Change background (B)">
   <option value="paper">Light ASCII</option><option value="plain">Plain paper</option>
@@ -64,9 +71,9 @@
  </form>
 </dialog>
 <dialog id="drawer" aria-label="Rooms">
- <div class="group"><h2>Rooms</h2><button id="close" aria-label="Close rooms"></button></div>
+ <div class="group"><h2>Rooms</h2><button type="button" id="close" aria-label="Close rooms"></button></div>
  <input type="search" id="search" placeholder="Find a conversation" aria-label="Find a conversation">
- <button id="sampleBtn">Play the demo</button><div id="list"></div>
+ <button type="button" id="sampleBtn">Play the demo</button><div id="list"></div>
 </dialog>
 <script>
 "use strict";
@@ -74,7 +81,6 @@ const $ = id => document.getElementById(id);
 const names = {claude:"Claude",codex:"Codex",gemini:"Gemini",host:"Host",guest:"Guest"};
 const seat = key => Object.hasOwn(names,key) ? key : "guest";
 const esc = text => String(text ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const format = text => esc(text).replace(/\*\*([^\n*]+)\*\*/g,"<strong>$1</strong>").replace(/`([^`\n]+)`/g,"<code>$1</code>");
 const paths = {
  challenge:"M3 4h18v13H10l-5 4v-4H3z M10 9a2 2 0 1 1 3 1.7q-1 .5-1 1.3M12 14h.01",
  rooms:"M3 5h18v14H3z M9 5v14", replay:"M3 4v6h6 M3 10a9 9 0 1 1 1 7",
@@ -83,10 +89,172 @@ const paths = {
  close:"M5 5l14 14M5 19L19 5",send:"M12 20V4 M5 11l7-7 7 7",
  play:"M6 4l13 8-13 8z",pause:"M8 5v14M16 5v14",next:"M5 5l10 7-10 7zM19 5v14",
  back:"M19 5L9 12l10 7zM5 5v14",check:"M4 12l5 5L20 6",
- change:"M9 5L3 11l6 6M4 11h10q7 0 7 8",blocked:"M5 5L19 19 M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0"
+ change:"M9 5L3 11l6 6M4 11h10q7 0 7 8",blocked:"M5 5L19 19 M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0",
+ lock:"M6 11V8a6 6 0 1 1 12 0v3 M5 11h14v9H5z",
+ hash:"M5 9h14 M4 15h14 M10 3L8 21 M16 3l-2 18",
+ file:"M6 3h9l4 4v14H6z M14 3v5h5 M9 13h6 M9 17h4",
+ layers:"M12 3l9 5-9 5-9-5z M3 13l9 5 9-5 M3 17l9 5 9-5",
+ info:"M12 16v-4 M12 8h.01 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0",
+ copy:"M9 9h11v11H9z M5 15H4V4h11v1",
+ arrowRight:"M5 12h14 M13 6l6 6-6 6",
+ shield:"M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z M9 12l2 2 4-4",
+ folder:"M3 6h6l2 2h10v10H3z"
 };
-const icon = key => '<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[key]+'"/></svg>';
+const icon = (key, cls="icon") => '<svg class="'+cls+'" aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[key]+'"/></svg>';
 for (const [el,k] of Object.entries({roomsBtn:"rooms",dismissChallenge:"close",close:"close",focus:"focus",back:"back",next:"next",send:"send",again:"replay"})) $(el).innerHTML=icon(k);
+
+// Inline XSS-safe markdown formatter: escapes HTML first and protects inline code spans.
+function formatInline(raw){
+ const codes=[];
+ let s=String(raw ?? "").replace(/\x00/g,"");
+ s=s.replace(/`([^`\n]+)`/g,(_,c)=>{
+  codes.push("<code>"+esc(c)+"</code>");
+  return "\x00C"+(codes.length-1)+"\x00";
+ });
+ s=esc(s);
+ s=s.replace(/\*\*([^*\n]+?)\*\*/g,"<strong>$1</strong>");
+ s=s.replace(/__([^_\n]+?)__/g,"<strong>$1</strong>");
+ s=s.replace(/(^|[\s([{"'])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=$|[\s.,;:!?)\]}"'])/g,"$1<em>$2</em>");
+ s=s.replace(/(^|[\s([{"'])_([^\s_](?:[^_\n]*?[^\s_])?)_(?=$|[\s.,;:!?)\]}"'])/g,"$1<em>$2</em>");
+ s=s.replace(/\x00C(\d+)\x00/g,(_,i)=>codes[+i]);
+ return s;
+}
+
+function renderCodeBlock(lang, body){
+ const label=String(lang||"").trim();
+ const head='<div class="codehead"><span class="codelang">'+esc(label||"code")+'</span><button type="button" class="copy-code" aria-label="Copy code">'+icon("copy","icon mini")+'<span>Copy</span></button></div>';
+ return '<div class="codeblock">'+head+'<pre><code>'+esc(body)+'</code></pre></div>';
+}
+
+function renderHandoffEmbed(raw){
+ let parsed=null;
+ try{parsed=JSON.parse(raw)}catch{return renderCodeBlock("council-handoff",raw)}
+ const steps=Array.isArray(parsed)?parsed:Array.isArray(parsed?.steps)?parsed.steps:Array.isArray(parsed?.handoffs)?parsed.handoffs:null;
+ if(!steps||!steps.length)return renderCodeBlock("council-handoff",raw);
+ const rows=steps.map((st,idx)=>{
+  const from=names[seat(st.from)]||String(st.from||"?");
+  const to=names[seat(st.to)]||String(st.to||"?");
+  const title=String(st.title||"");
+  const goal=String(st.goal||"");
+  const delivs=Array.isArray(st.deliverables)?st.deliverables.map(d=>'<li>'+formatInline(String(d))+'</li>').join(""):"";
+  const acc=st.acceptance?'<div class="embed-acc"><b>Accept:</b> '+formatInline(String(st.acceptance))+'</div>':"";
+  return '<div class="embed-step"><div class="embed-step-head"><span class="embed-num">'+(idx+1)+'</span><strong>'+esc(from)+' ↔ '+esc(to)+'</strong>'+(title?'<span class="embed-step-title">'+esc(title)+'</span>':"")+'</div>'+(goal?'<p class="embed-goal">'+formatInline(goal)+'</p>':"")+(delivs?'<ul class="embed-delivs">'+delivs+'</ul>':"")+acc+'</div>';
+ }).join("");
+ return '<details class="embed-card embed-handoff"><summary><span class="embed-badge">'+icon("layers","icon mini")+'Handoff</span><strong>Handoff Plan</strong><span class="embed-meta">'+steps.length+' step'+(steps.length===1?"":"s")+'</span></summary><div class="embed-body">'+rows+'</div></details>';
+}
+
+function renderFileEmbed(pathText, body, depth){
+ const cleanPath=String(pathText||"").trim();
+ const lines=body?body.split("\n").length:0;
+ const isMd=/\.mdx?$/i.test(cleanPath);
+ const inner=(isMd && depth<1)
+  ?'<div class="embed-md">'+renderMarkdown(body,depth+1)+'</div>'
+  :'<pre class="embed-pre"><code>'+esc(body)+'</code></pre>';
+ return '<details class="embed-card embed-file"><summary><span class="embed-badge">'+icon("file","icon mini")+'File</span><strong>Saved '+esc(cleanPath)+'</strong><span class="embed-meta">'+lines+' line'+(lines===1?"":"s")+'</span></summary><div class="embed-body">'+inner+'</div></details>';
+}
+
+function renderMarkdownBlocks(chunk, depth){
+ const lines=chunk.split("\n");
+ const out=[];
+ let i=0;
+ while(i<lines.length){
+  const line=lines[i];
+  if(!line.trim()){i++;continue}
+  const h=/^(#{1,4})\s+(.*)$/.exec(line);
+  if(h){
+   const cls=h[1].length<=2?"md-h":"md-h md-sub";
+   out.push('<div class="'+cls+'">'+formatInline(h[2].trim())+'</div>');
+   i++;continue;
+  }
+  if(/^\s{0,3}(?:---|\*\*\*|___)\s*$/.test(line)){
+   out.push('<hr class="md-hr">');
+   i++;continue;
+  }
+  if(/^\s{0,3}>\s?/.test(line)){
+   const q=[];
+   while(i<lines.length && /^\s{0,3}>\s?/.test(lines[i])){
+    q.push(lines[i].replace(/^\s{0,3}>\s?/,""));i++;
+   }
+   out.push('<blockquote class="md-quote">'+q.map(formatInline).join("<br>")+'</blockquote>');
+   continue;
+  }
+  // Lightweight GFM pipe table support
+  if(line.includes("|") && i+1<lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i+1]) && lines[i+1].includes("-")){
+   const splitRow=r=>r.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map(c=>c.trim());
+   const headers=splitRow(line);
+   i+=2;
+   const rows=[];
+   while(i<lines.length && lines[i].includes("|") && lines[i].trim()){
+    rows.push(splitRow(lines[i]));i++;
+   }
+   const th=headers.map(c=>'<th>'+formatInline(c)+'</th>').join("");
+   const tr=rows.map(r=>'<tr>'+headers.map((_,k)=>'<td>'+formatInline(r[k]??"")+'</td>').join("")+'</tr>').join("");
+   out.push('<div class="md-table-wrap"><table class="md-table"><thead><tr>'+th+'</tr></thead><tbody>'+tr+'</tbody></table></div>');
+   continue;
+  }
+  if(/^\s*[-*]\s+/.test(line)){
+   const items=[];
+   while(i<lines.length && /^\s*[-*]\s+/.test(lines[i])){
+    items.push('<li>'+formatInline(lines[i].replace(/^\s*[-*]\s+/,""))+'</li>');i++;
+   }
+   out.push('<ul class="md-list">'+items.join("")+'</ul>');
+   continue;
+  }
+  if(/^\s*\d+\.\s+/.test(line)){
+   const items=[];
+   while(i<lines.length && /^\s*\d+\.\s+/.test(lines[i])){
+    items.push('<li>'+formatInline(lines[i].replace(/^\s*\d+\.\s+/,""))+'</li>');i++;
+   }
+   out.push('<ol class="md-list">'+items.join("")+'</ol>');
+   continue;
+  }
+  const para=[];
+  while(i<lines.length && lines[i].trim() && !/^(#{1,4})\s+/.test(lines[i]) && !/^\s{0,3}>\s?/.test(lines[i]) && !/^\s*[-*]\s+/.test(lines[i]) && !/^\s*\d+\.\s+/.test(lines[i]) && !/^\s{0,3}(?:---|\*\*\*|___)\s*$/.test(lines[i])){
+   if(lines[i].includes("|") && i+1<lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i+1]) && lines[i+1].includes("-"))break;
+   para.push(lines[i]);i++;
+  }
+  out.push('<p class="md-p">'+para.map(formatInline).join("<br>")+'</p>');
+ }
+ return out.join("");
+}
+
+function splitMarkdownSegments(raw){
+ const text=String(raw ?? "").replace(/\r\n?/g,"\n");
+ const lines=text.split("\n");
+ const segs=[];
+ let buf=[], i=0;
+ while(i<lines.length){
+  const open=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+  if(open){
+   if(buf.length){segs.push({kind:"text",text:buf.join("\n")});buf=[]}
+   const ch=open[1][0], len=open[1].length, info=open[2].trim();
+   const bodyLines=[];
+   i++;
+   const closeRe=new RegExp("^ {0,3}"+ch+"{"+len+",}\\s*$");
+   while(i<lines.length && !closeRe.test(lines[i])){
+    bodyLines.push(lines[i]);i++;
+   }
+   if(i<lines.length)i++;
+   segs.push({kind:"fence",info,body:bodyLines.join("\n")});
+  }else{
+   buf.push(lines[i]);i++;
+  }
+ }
+ if(buf.length)segs.push({kind:"text",text:buf.join("\n")});
+ return segs;
+}
+
+function renderMarkdown(raw, depth=0){
+ const segs=splitMarkdownSegments(raw);
+ return segs.map(seg=>{
+  if(seg.kind==="text")return renderMarkdownBlocks(seg.text,depth);
+  if(seg.info.startsWith("council-file:"))return renderFileEmbed(seg.info.slice("council-file:".length),seg.body,depth);
+  if(seg.info==="council-handoff")return renderHandoffEmbed(seg.body);
+  return renderCodeBlock(seg.info,seg.body);
+ }).join("");
+}
+
+const format = text => renderMarkdown(text, 0);
 
 // A scripted example is isolated from the filesystem and always marked Demo.
 const sample={name:"Can a double click charge twice?",host:"claude",seats:["codex"],working:[],items:[
@@ -99,26 +267,81 @@ const sample={name:"Can a double click charge twice?",host:"claude",seats:["code
  {type:"turn",seat:"codex",phase:"review",status:"done",verdict:"APPROVED",answer:"That covers both paths. If the first response never reaches the customer, the retry still resolves to the original payment."},
  {type:"host",text:"I’ll keep the button disabled for feedback. The server and payment provider handle the actual guarantee."}
 ].map((m,i)=>({...m,key:"demo"+i}))};
+
 let autoReplay=false;
 let current="",rooms=[],version="",data=null,playing=false,playback=false,demo=false,pos=0,speed=1;
+let activeChannel="all";
 let timer,notice,epoch=0,busy=false,armedUntil=0,previous=new Map(),stick=true,online=true;
+let channelSignature="",channelObserver=null;
 const feed=$("feed"), chat=$("chat");
-const phase={review:"Plan review",build:"Build",inspect:"Inspection"};
+const phaseNames={review:"Plan review",build:"Build",inspect:"Inspection"};
+const stageLabels={roundtable:"Group Chat",discuss:"Phase 1 · Group Discussion",awaiting_approval:"Approval Gate",handoff:"Phase 2 · 1v1 Handoffs",review:"Phase 3 · Final Group Review",done:"Completed"};
+
 function titleOf(room){
  const name=room.name || "Conversation";
  return name.includes(" ") ? name : name.replace(/[-_]/g," ").replace(/^./,c=>c.toUpperCase());
+}
+function shortPath(p){
+ const parts=String(p||"").split(/[\\/]+/).filter(Boolean);
+ return parts.length>3?"…/"+parts.slice(-3).join("/"):String(p||"");
 }
 function toast(text){
  clearTimeout(notice);$("toast").hidden=false;$("toast").textContent=text;
  notice=setTimeout(()=>$("toast").hidden=true,4200);
 }
-function details(label,body){
- return '<details><summary>'+esc(label)+'</summary><div class="more">'+body+'</div></details>';
+async function copyText(value, button){
+ let ok=false;
+ try{
+  if(navigator.clipboard && window.isSecureContext){
+   await navigator.clipboard.writeText(value);ok=true;
+  }
+ }catch{}
+ if(!ok){
+  try{
+   const ta=document.createElement("textarea");
+   ta.value=value;ta.setAttribute("readonly","");
+   ta.style.cssText="position:fixed;top:-9999px;opacity:0";
+   document.body.append(ta);ta.select();
+   ok=document.execCommand("copy");
+   ta.remove();
+  }catch{}
+ }
+ if(ok){
+  toast("Copied to clipboard");
+  if(button){
+   const orig=button.innerHTML;
+   button.classList.add("copied");
+   button.innerHTML=icon("check","icon mini")+"<span>Copied</span>";
+   setTimeout(()=>{button.classList.remove("copied");button.innerHTML=orig},1800);
+  }
+ }else{
+  toast("Select and copy the command manually.");
+ }
+}
+function details(label,body,cls=""){
+ return '<details'+(cls?' class="'+cls+'"':'')+'><summary>'+esc(label)+'</summary><div class="more">'+body+'</div></details>';
+}
+function stripPeerControlLines(text){
+ let s=String(text||"").trim();
+ for(let k=0;k<3;k++){
+  const next=s
+   .replace(/\n?\s*[*_`]*STATUS:\s*(CONTINUE|DONE|NEED_HUMAN)[*_`]*\s*$/i,"")
+   .replace(/\n?\s*[*_`]*NEXT:\s*(gemini|codex|claude|@[a-z]+)[*_`]*\s*$/i,"")
+   .trim();
+  if(next===s)break;
+  s=next;
+ }
+ return s;
 }
 function verdictTag(m){
  if(m.outside){
   const label=m.assessment==="tie"?"Tie-break":m.assessment==="check"?"Claim check":m.fallback?"Fresh session":"Outside view";
   return '<span class="tag outside">'+icon("challenge")+label+'</span>';
+ }
+ if(m.peer && m.status==="done" && m.status_tag){
+  if(m.status_tag==="DONE")return '<span class="tag good">'+icon("check")+'Done</span>';
+  if(m.status_tag==="NEED_HUMAN")return '<span class="tag bad">'+icon("blocked")+'Needs human</span>';
+  return "";
  }
  const verdict=m.status==="done" && m.verdict;
  if(!["APPROVED","REVISE","BLOCKED"].includes(verdict))return "";
@@ -126,49 +349,304 @@ function verdictTag(m){
  const label=blocked?"Blocked":!yes?"Changes requested":m.phase==="review"?"Plan approved":m.phase==="inspect"?"Inspection passed":"Looks good";
  return '<span class="tag '+(yes?"good":blocked?"bad":"")+'">'+icon(yes?"check":blocked?"blocked":"change")+label+'</span>';
 }
+function isStaged(d=data?.dialogue){
+ return d?.workflow==="staged";
+}
+function channelShortLabel(ch){
+ if(!ch)return "All";
+ if(ch.id==="group:discuss")return "Discussion";
+ if(ch.id==="group:review")return "Final Review";
+ if(ch.id==="group")return "Group";
+ return ch.label || ch.id;
+}
+function channelPill(m){
+ if(!isStaged() || activeChannel!=="all" || !m.channel)return "";
+ const isDm=m.channel.startsWith("dm:");
+ return '<span class="ch-pill '+(isDm?"dm":"group")+'" title="'+esc(m.channel_label||m.channel)+'">'+icon(isDm?"lock":"hash","icon tiny")+esc(channelShortLabel({id:m.channel,label:m.channel_label}))+'</span>';
+}
+function mentionChip(m){
+ if(!m.next_seat)return "";
+ const k=seat(m.next_seat);
+ return '<span class="mention-chip '+k+'" title="Next turn routed to '+names[k]+'"><i class="seat-dot"></i>→ '+names[k]+'</span>';
+}
 function content(m){
  const running=m.status==="running", pending=m.status==="pending";
  let text=String(m.answer ?? m.text ?? "").trim();
  let html="";
- if(verdictTag(m)){
+ if(m.peer){
+  text=stripPeerControlLines(text);
+ }else if(verdictTag(m)){
   text=text.replace(/\s*VERDICT:\s*(APPROVED|REVISE|BLOCKED)\s*$/,"");
  }
  if(running || pending){
-  html+='<span class="dots"><i></i><i></i><i></i></span><span class="thinking">'+(pending?"Waiting for result":m.outside?"Checking the claim":({review:"Reviewing the plan",build:"Building",inspect:"Inspecting changes"}[m.phase]||"Working"))+'</span>';
+  const waitLabel=pending?"Waiting for result":m.outside?"Checking the claim":m.stage==="discuss"?"Drafting plan":m.stage==="handoff"?"Working in 1v1 handoff":m.stage==="review"?"Final read-only review":({review:"Reviewing the plan",build:"Building",inspect:"Inspecting changes"}[m.phase]||"Working");
+  html+='<span class="dots"><i></i><i></i><i></i></span><span class="thinking">'+esc(waitLabel)+'</span>';
  } else {
   if(m.status==="failed"||m.status==="stopped") html+='<div class="error">'+(m.status==="failed"?"Round failed":"Round stopped")+(text?" · Partial answer":"")+'</div>';
-  const para=text.search(/\n\s*\n/);
-  const cut=para>0 && para<360 && (m.type==="ask"||text.length>385) ? para : text.length>385 ? Math.max(280,text.lastIndexOf(" ",355)) : text.length;
-  html+='<div class="text">'+format(text.slice(0,cut))+(cut<text.length && cut!==para?"…":"")+'</div>';
-  if(cut<text.length) html+=details(m.type==="ask"?"Full brief":"Full message",format(text));
+  // Separate special council-file / council-handoff embeds so they always render as neat collapsible chips.
+  const segs=splitMarkdownSegments(text);
+  const embeds=segs.filter(s=>s.kind==="fence" && (s.info.startsWith("council-file:")||s.info==="council-handoff"));
+  const proseRaw=segs.filter(s=>!(s.kind==="fence" && (s.info.startsWith("council-file:")||s.info==="council-handoff")))
+   .map(s=>s.kind==="text"?s.text:("```"+s.info+"\n"+s.body+"\n```")).join("\n").trim();
+  const limit=m.type==="ask"?380:680;
+  if(proseRaw){
+   if(proseRaw.length>limit){
+    const para=proseRaw.search(/\n\s*\n/);
+    const cut=para>120 && para<limit ? para : proseRaw.lastIndexOf("\n",limit)>160 ? proseRaw.lastIndexOf("\n",limit) : Math.max(280,proseRaw.lastIndexOf(" ",limit-30));
+    const head=proseRaw.slice(0,cut).trim();
+    const preview=head+(cut<proseRaw.length && cut!==para?"…":"");
+    // Avoid breaking an open code fence inside the preview slice.
+    const fenceCount=(preview.match(/^ {0,3}(?:`{3,}|~{3,})/gm)||[]).length;
+    if(fenceCount%2===0){
+     html+='<div class="text md">'+format(preview)+'</div>';
+     html+=details(m.type==="ask"?"Full brief":"Full message",'<div class="md">'+format(proseRaw)+'</div>');
+    }else{
+     html+='<div class="text md">'+format(proseRaw)+'</div>';
+    }
+   }else{
+    html+='<div class="text md">'+format(proseRaw)+'</div>';
+   }
+  }
+  if(embeds.length){
+   html+='<div class="embeds">'+embeds.map(s=>s.info.startsWith("council-file:")?renderFileEmbed(s.info.slice("council-file:".length),s.body,0):renderHandoffEmbed(s.body)).join("")+'</div>';
+  }
  }
  const report=m.review;
  if(report){
-  const items=(report.findings||[]).map(f=>'<strong>'+esc(f.id)+' · '+esc(f.severity)+'</strong>  '+esc(f.path)+'\n'+format(f.evidence)+'\n'+format(f.fix)).join("\n\n");
+  const items=(report.findings||[]).map(f=>'<strong>'+esc(f.id)+' · '+esc(f.severity)+'</strong>  '+esc(f.path)+'\n'+formatInline(f.evidence)+'\n'+formatInline(f.fix)).join("\n\n");
   const other=["coverage","limitations"].map(k=>report[k]?.length?'<strong>'+(k==="coverage"?"Checked":"Limitations")+'</strong>\n'+report[k].map(esc).join("\n"):"").filter(Boolean);
-  if(items || other.length)html+=details(items?report.findings.length+" finding"+(report.findings.length===1?"":"s"):"Review details",[items,...other].filter(Boolean).join("\n\n"));
+  if(items || other.length)html+=details(items?report.findings.length+" finding"+(report.findings.length===1?"":"s"):"Review details",'<div class="more-pre">'+[items,...other].filter(Boolean).join("\n\n")+'</div>');
+ }
+ const written=Array.isArray(m.written_files)?m.written_files:[];
+ const rejected=Array.isArray(m.rejected_files)?m.rejected_files:[];
+ if(m.files_changed || written.length || rejected.length || m.checkpoint){
+  const fc=m.files_changed||{}, rows=[];
+  for(const f of written)rows.push('<div class="detail ok"><b>save</b><span>'+esc(f)+'</span></div>');
+  for(const f of rejected)rows.push('<div class="detail bad"><b>deny</b><span>'+esc(f)+' (rejected)</span></div>');
+  for(const f of fc.added||[])rows.push('<div class="detail ok"><b>+</b><span>'+esc(f.rel||f.abs)+'</span></div>');
+  for(const f of fc.modified||[])rows.push('<div class="detail mod"><b>~</b><span>'+esc(f.rel||f.abs)+'</span></div>');
+  for(const f of fc.deleted||[])rows.push('<div class="detail bad"><b>−</b><span>'+esc(f.rel||f.abs)+'</span></div>');
+  if(rows.length||m.checkpoint){
+   const parts=[];
+   const diffCount=(fc.added?.length||0)+(fc.modified?.length||0)+(fc.deleted?.length||0);
+   if(diffCount)parts.push("Files changed ("+diffCount+")");
+   else if(written.length)parts.push("Saved ("+written.length+")");
+   if(rejected.length)parts.push(rejected.length+" rejected");
+   if(m.checkpoint)parts.push(m.checkpoint);
+   html+=details(parts.join(" · ")||"Checkpoint",rows.join("")||'<div class="detail"><span>Checkpoint '+esc(m.checkpoint)+'</span></div>',rejected.length?"has-rejected":"");
+  }
  }
  if((m.warning || m.error) && !String(m.error||"").endsWith(text||"___")) html+='<div class="error">'+esc(m.error||m.warning)+'</div>';
  const steps=m.steps||[];
  if(steps.length) html+=details("Activity ("+steps.length+")",steps.map(s=>'<div class="detail"><b>'+esc(s.kind)+'</b><span>'+(s.state==="no"?"Failed · ":"")+esc(s.text)+'</span></div>').join(""));
  return html;
 }
-function row(m){
+function dmPairForActiveChannel(){
+ if(!activeChannel.startsWith("dm:") || !data?.dialogue?.handoffs)return null;
+ const st=data.dialogue.handoffs.find(h=>h.channel===activeChannel);
+ return st && Array.isArray(st.pair) && st.pair.length===2 ? st.pair : null;
+}
+function row(m, dmPair=null){
+ if(m.type==="task"){
+  const wf=m.workflow==="staged"?"Staged 3-Phase":"Roundtable";
+  const line=(m.seats||[]).map(s=>names[seat(s)]).join(" · ");
+  const chips=[];
+  chips.push('<span class="meta-chip accent">'+esc(wf)+'</span>');
+  if(m.mode)chips.push('<span class="meta-chip">'+esc(m.mode)+'</span>');
+  if(line)chips.push('<span class="meta-chip">'+esc(line)+'</span>');
+  if(m.plan_file && m.workflow==="staged"){
+   chips.push('<span class="meta-chip plan" title="'+(m.plan_sha256?"SHA-256: "+esc(m.plan_sha256):"Plan file")+'">'+icon("file","icon tiny")+esc(m.plan_file)+(m.plan_sha256?' <em>'+esc(m.plan_sha256.slice(0,8))+'</em>':"")+'</span>');
+  }
+  if(m.workspace)chips.push('<span class="meta-chip path" title="'+esc(m.workspace)+'">'+icon("folder","icon tiny")+esc(shortPath(m.workspace))+'</span>');
+  let pipeline="";
+  const hs=Array.isArray(m.handoffs)?m.handoffs:[];
+  if(hs.length){
+   const doneCount=hs.filter(h=>h.status==="done").length;
+   const hRows=hs.map(h=>{
+    const f=names[seat(h.from)]||h.from, t=names[seat(h.to)]||h.to;
+    const stCls=h.status==="done"?"done":h.status==="running"?"running":h.status==="failed"?"failed":"pending";
+    const mark=h.status==="done"?icon("check","icon tiny"):h.status==="failed"?icon("blocked","icon tiny"):String(h.index||"");
+    return '<div class="pipe-row '+stCls+'"><span class="pipe-dot">'+mark+'</span><strong>Step '+esc(h.index)+' · '+esc(f)+' ↔ '+esc(t)+'</strong><span class="pipe-title">'+esc(h.title||"")+'</span><span class="pipe-turns">'+esc(h.turn_count??0)+'/'+esc(h.max_turns??"?")+'</span></div>';
+   }).join("");
+   pipeline='<details class="pipe-details"><summary>'+icon("layers","icon tiny")+'Handoff pipeline ('+doneCount+'/'+hs.length+' done)</summary><div class="pipe-list">'+hRows+'</div></details>';
+  }
+  return '<div class="taskcard"><div class="taskmeta">'+chips.join("")+'</div><div class="bubble text md">'+format(m.text)+'</div>'+pipeline+'</div>';
+ }
+ if(m.type==="system"){
+  return '<div class="system-note '+esc(m.kind||"notice")+'">'+icon("info","icon mini")+'<span class="sys-body">'+formatInline(m.text)+'</span>'+channelPill(m)+'</div>';
+ }
  if(m.type==="note"){
-  const title=m.target?"You challenged "+esc(m.target.speaker):"You";
-  const quote=m.target?'<blockquote>'+format(m.target.quote)+'</blockquote>':"";
-  const status=m.invited?(m.fallback?"Fresh session with ":"Invited ")+names[seat(m.invited)]:(m.seen?"Delivered to host":"Queued for host");
-  return '<div class="you"><div class="notehead"><b>'+title+'</b><span>'+status+'</span></div>'+quote+'<div class="bubble text">'+esc(m.text)+'</div></div>';
+  const chBadge=channelPill(m);
+  const title=m.target?"You challenged "+esc(m.target.speaker):m.source==="message"?"You (CLI)":"You";
+  const quote=m.target?'<blockquote>'+formatInline(m.target.quote)+'</blockquote>':"";
+  const status=m.invited?(m.fallback?"Fresh session with ":"Invited ")+names[seat(m.invited)]:(m.seen?"Delivered":"Queued");
+  return '<div class="you"><div class="notehead"><b>'+title+'</b><span>'+status+'</span>'+chBadge+'</div>'+quote+'<div class="bubble text">'+formatInline(m.text)+'</div></div>';
  }
  if(m.action)return '<div class="chapter">'+esc(m.text)+'</div>';
  const guest=m.type==="turn",who=seat(guest?m.seat:(data.host||"host"));
- const action=m.challenge&&!playback?'<button class="challenge" data-key="'+esc(m.key)+'" aria-label="Challenge this message from '+names[who]+'">'+icon("challenge")+'Challenge this</button>':"";
+ const action=m.challenge&&!playback?'<button type="button" class="challenge" data-key="'+esc(m.key)+'" aria-label="Challenge this message from '+names[who]+'">'+icon("challenge")+'Challenge this</button>':"";
  const active=m.status==="running";
- const role=m.outside?(m.assessment?(m.fallback?"Fresh session":"Outside view"):""):guest?(m.phase==="build"?"Builder":m.phase==="inspect"?"Inspector":m.phase==="review"?"Reviewer":"Guest"):"Host";
+ const role=m.outside?(m.assessment?(m.fallback?"Fresh session":"Outside view"):""):m.peer?(m.peer_turn?"Turn "+m.peer_turn:"Peer"):guest?(m.phase==="build"?"Builder":m.phase==="inspect"?"Inspector":m.phase==="review"?"Reviewer":"Guest"):"Host";
  const time=m.at?new Date(m.at*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"}):"";
  const avatar=["claude","codex","gemini"].includes(who)?'<svg class="seatMark" viewBox="0 0 24 24" aria-hidden="true"><use href="#'+who+'"/></svg>':"";
- return '<div class="row '+who+(guest?" right":"")+(active?" speaking":"")+'"><div class="copy"><div class="speaker"><span class="mark">'+avatar+'</span>'+names[who]+'<span class="role">'+role+(m.model?" · "+esc(m.model):"")+'</span><span class="time">'+esc(time)+'</span>'+verdictTag(m)+'</div><div class="bubble">'+content(m)+'</div>'+action+'</div></div>';
+ let side=m.peer?" peer":guest?" right":"";
+ if(dmPair && guest && !m.outside){
+  side=who===dmPair[1]?" dm dm-right right":" dm dm-left";
+ }
+ const metaBits=channelPill(m)+mentionChip(m);
+ return '<div class="row '+who+side+(active?" speaking":"")+'"><div class="copy"><div class="speaker"><span class="mark">'+avatar+'</span><span class="sname">'+names[who]+'</span><span class="role">'+esc(role)+(m.model?" · "+esc(m.model):"")+'</span>'+metaBits+'<span class="time">'+esc(time)+'</span>'+verdictTag(m)+'</div><div class="bubble">'+content(m)+'</div>'+action+'</div></div>';
 }
+
+function renderStageBar(d){
+ const bar=$("stagebar");
+ if(!isStaged(d)){bar.innerHTML="";return}
+ const p=d.phase||"discuss";
+ const handoffs=Array.isArray(d.handoffs)?d.handoffs:[];
+ const hDone=handoffs.filter(h=>h.status==="done").length;
+ const awaiting=d.status==="awaiting_approval"||p==="awaiting_approval";
+ const s1=awaiting||p==="handoff"||p==="review"||p==="done"?"done":"active";
+ const s2=p==="review"||p==="done"?"done":p==="handoff"?"active":awaiting?"gate":"pending";
+ const s3=p==="done"&&d.status==="consensus"?"done":p==="review"?"active":"pending";
+ const stepHtml=(num,state,title,sub)=>'<div class="stage-step '+state+'"><span class="stage-num">'+(state==="done"?icon("check","icon tiny"):num)+'</span><div class="stage-copy"><strong>'+title+'</strong><span>'+sub+'</span></div></div>';
+ const sub1=(d.discuss_turn_count??0)+'/'+(d.discuss_max_turns??9)+' turns'+(s1==="done"?" · Plan ready":"");
+ const sub2=awaiting?"Awaiting approval":handoffs.length?(hDone+'/'+handoffs.length+' steps'):"Queued";
+ const sub3=s3==="done"?"Consensus":p==="done"?(d.status||"Done"):(d.review_turn_count??0)+'/'+(d.review_max_turns??6)+' turns';
+ const gateHtml=awaiting?'<span class="gate-pill">'+icon("shield","icon tiny")+'Approval gate</span>':"";
+ bar.innerHTML=
+  stepHtml(1,s1,"Group Discussion",sub1)+
+  '<span class="stage-conn '+(s1==="done"?"done":"")+'">'+gateHtml+'</span>'+
+  stepHtml(2,s2,"1v1 Handoffs",sub2)+
+  '<span class="stage-conn '+(s2==="done"?"done":"")+'"></span>'+
+  stepHtml(3,s3,"Final Review",sub3);
+}
+
+function setupChannelScrollHints(tablist){
+ if(channelObserver){channelObserver.disconnect();channelObserver=null}
+ if(CSS.supports("animation-timeline","scroll()"))return;
+ const first=tablist.firstElementChild, last=tablist.lastElementChild;
+ if(!first||!last)return;
+ channelObserver=new IntersectionObserver(entries=>{
+  for(const {target,intersectionRatio} of entries){
+   tablist.classList.toggle(target===first?"more-start":"more-end",intersectionRatio<1);
+  }
+ },{root:tablist,threshold:1,rootMargin:"1px"});
+ channelObserver.observe(first);
+ if(last!==first)channelObserver.observe(last);
+}
+
+function selectChannel(chId, focusTab=false){
+ activeChannel=chId||"all";
+ const url=new URL(location.href);
+ if(activeChannel==="all")url.searchParams.delete("channel");else url.searchParams.set("channel",activeChannel);
+ history.replaceState(null,"",url);
+ updateChannelSelection(focusTab);
+ stick=true;draw(true);
+}
+
+function updateChannelSelection(focusTab=false){
+ const tabs=Array.from($("channels").querySelectorAll('[role="tab"]'));
+ for(const tab of tabs){
+  const sel=tab.dataset.channel===activeChannel;
+  tab.setAttribute("aria-selected",sel?"true":"false");
+  tab.tabIndex=sel?0:-1;
+  if(sel){
+   if(focusTab)tab.focus();
+   try{tab.scrollIntoView({block:"nearest",inline:"nearest"})}catch{}
+  }
+ }
+}
+
+function renderChannels(d){
+ const wrap=$("workflowChrome"), tablist=$("channels");
+ if(!isStaged(d)||playback){
+  wrap.hidden=true;
+  channelSignature="";
+  return;
+ }
+ wrap.hidden=false;
+ const channels=Array.isArray(d.channels)?d.channels:[];
+ const totalCount=data.items.filter(i=>i.type!=="task").length;
+ const list=[{id:"all",label:"All",stage:"all",count:totalCount,active:false,status:null},...channels];
+ if(!list.some(c=>c.id===activeChannel))activeChannel="all";
+ const sig=list.map(c=>c.id).join("|");
+ if(sig!==channelSignature){
+  channelSignature=sig;
+  const frag=document.createDocumentFragment();
+  for(const ch of list){
+   const b=document.createElement("button");
+   b.type="button";
+   b.setAttribute("role","tab");
+   b.dataset.channel=ch.id;
+   b.className="ch-tab";
+   b.onclick=()=>selectChannel(ch.id,false);
+   frag.append(b);
+  }
+  tablist.replaceChildren(frag);
+  setupChannelScrollHints(tablist);
+ }
+ const tabs=Array.from(tablist.querySelectorAll('[role="tab"]'));
+ const running=d.status==="running";
+ list.forEach((ch,idx)=>{
+  const b=tabs[idx];
+  const isDm=ch.id.startsWith("dm:");
+  const isAll=ch.id==="all";
+  const isAwaiting=ch.status==="awaiting_approval";
+  const isDone=ch.status==="done";
+  const isActiveLive=running && ch.active;
+  b.title=ch.label;
+  b.classList.toggle("dm",isDm);
+  b.classList.toggle("ch-live",isActiveLive);
+  b.classList.toggle("ch-done",isDone && !isActiveLive);
+  b.classList.toggle("ch-await",isAwaiting);
+  const lead=isAll?'':isActiveLive?'<i class="tab-dot live"></i>':isAwaiting?'<i class="tab-dot await"></i>':isDone?icon("check","icon tiny tab-check"):icon(isDm?"lock":"hash","icon tiny");
+  const lockCue=(isDm && (isActiveLive||isDone))?icon("lock","icon tiny tab-lock"):"";
+  const label=channelShortLabel(ch);
+  const nextHtml=lead+lockCue+'<span class="tab-label">'+esc(label)+'</span><span class="tab-count">'+esc(ch.count)+'</span>';
+  if(b.source!==nextHtml){b.innerHTML=nextHtml;b.source=nextHtml}
+  const sel=ch.id===activeChannel;
+  b.setAttribute("aria-selected",sel?"true":"false");
+  b.tabIndex=sel?0:-1;
+ });
+}
+
+$("channels").addEventListener("keydown",e=>{
+ const tabs=Array.from($("channels").querySelectorAll('[role="tab"]'));
+ if(!tabs.length)return;
+ const idx=tabs.indexOf(document.activeElement);
+ if(idx<0)return;
+ let target=-1;
+ if(e.key==="ArrowRight")target=(idx+1)%tabs.length;
+ else if(e.key==="ArrowLeft")target=(idx-1+tabs.length)%tabs.length;
+ else if(e.key==="Home")target=0;
+ else if(e.key==="End")target=tabs.length-1;
+ if(target>=0){
+  e.preventDefault();
+  selectChannel(tabs[target].dataset.channel,true);
+ }
+});
+
+function dmBannerHtml(step){
+ const f=names[seat(step.from)]||step.from, t=names[seat(step.to)]||step.to;
+ const delivs=Array.isArray(step.deliverables)&&step.deliverables.length
+  ?'<ul class="dm-delivs">'+step.deliverables.map(x=>'<li>'+formatInline(x)+'</li>').join("")+'</ul>':"";
+ const acc=step.acceptance?'<div class="dm-acc"><b>Acceptance:</b> '+formatInline(step.acceptance)+'</div>':"";
+ const stLabel=step.status==="done"?"Completed":step.status==="running"?"Active":step.status==="failed"?"Failed":"Pending";
+ const ck=(step.checkpoints||[]).length?'<span class="meta-chip">'+esc(step.checkpoints.length)+' checkpoint'+(step.checkpoints.length===1?"":"s")+'</span>':"";
+ return '<div class="dm-banner"><div class="dm-banner-head"><span class="dm-privacy">'+icon("lock","icon tiny")+'Private 1v1 · '+esc(f)+' ↔ '+esc(t)+'</span><span class="meta-chip">'+esc(stLabel)+' · '+esc(step.turn_count??0)+'/'+esc(step.max_turns??"?")+' turns</span>'+ck+'</div>'+(step.title?'<div class="dm-title">'+esc(step.title)+'</div>':"")+(step.goal?'<div class="dm-goal">'+formatInline(step.goal)+'</div>':"")+delivs+acc+'</div>';
+}
+
+function approvalCardHtml(d){
+ const roomId=d.room||current||"room";
+ const cmd="python skills/council/scripts/dialogue.py --resume "+roomId+" --approve";
+ const planFile=d.plan_file||"COUNCIL_PLAN.md";
+ const steps=Array.isArray(d.handoffs)?d.handoffs:[];
+ const stepList=steps.map(h=>{
+  const f=names[seat(h.from)]||h.from, t=names[seat(h.to)]||h.to;
+  return '<div class="ap-step"><span class="embed-num">'+esc(h.index)+'</span><div><strong>'+esc(f)+' ↔ '+esc(t)+(h.title?' · '+esc(h.title):"")+'</strong>'+(h.goal?'<small>'+formatInline(h.goal)+'</small>':"")+'</div></div>';
+ }).join("");
+ return '<div class="approval-card" role="region" aria-label="Approval gate"><div class="ap-head"><span class="ap-badge">'+icon("shield","icon mini")+'Approval Gate</span><strong>Ready to start Phase 2 handoffs</strong></div><p class="ap-desc">Review <code class="ap-plan">'+esc(planFile)+'</code>'+(d.created_in_discuss?.length?' <span class="ap-note">(created in Phase 1)</span>':'')+' and edit <code>handoff.json</code> in the room folder if you want to adjust pairs or deliverables.</p>'+(stepList?'<div class="ap-steps">'+stepList+'</div>':"")+'<div class="ap-cmd-row"><code class="ap-cmd">'+esc(cmd)+'</code><button type="button" class="ap-copy" data-copy-cmd="'+esc(cmd)+'" aria-label="Copy approval command">'+icon("copy","icon mini")+'<span>Copy</span></button></div><div class="ap-alt">Need revisions first? Leave a note below or run <code>--resume '+esc(roomId)+' --message "…"</code> to return to Group Discussion.</div></div>';
+}
+
 // Camera replay frames whole turns. Stepping backward restores earlier messages.
 function fitFrame(){
  const rows=Array.from(chat.children);
@@ -186,45 +664,84 @@ function fitFrame(){
  }
 }
 window.addEventListener("resize",()=>{fitFrame();if(stick)goEnd()});
-// Translated bubbles briefly inflate scrollHeight as a challenge lands. Measure
-// the actual chat layout so the reply stays in view unless the reader scrolls up.
 function chatEnd(){return Math.max(0,chat.offsetHeight-feed.clientHeight)}
 function goEnd(){
  stick=true;feed.scrollTop=chatEnd();$("jump").hidden=true;
 }
 feed.onscroll=()=>{stick=chatEnd()-feed.scrollTop<45;$("jump").hidden=stick};
 $("jump").onclick=goEnd;
+
+function hintTextFor(d, active){
+ if(!data.peer){
+  return active&&!active.outside?"Your note reaches the host when the round ends.":"Notes wait here until the host checks in. They don’t start a new round.";
+ }
+ if(!isStaged(d))return "Your note will be delivered to all participants on their next turn.";
+ if(d.status==="awaiting_approval"||d.phase==="awaiting_approval"){
+  return "Run --approve to start Phase 2, or send a note here to revise Phase 1.";
+ }
+ if(d.phase==="handoff"){
+  const idx=d.current_handoff_index;
+  const st=Array.isArray(d.handoffs)&&typeof idx==="number"?d.handoffs[idx]:null;
+  if(st){
+   const f=names[seat(st.from)]||st.from, t=names[seat(st.to)]||st.to;
+   return "Jump-in notes route privately to "+f+" ↔ "+t+" (Step "+st.index+") on their next turn.";
+  }
+  return "Jump-in notes route privately to the active 1v1 handoff pair.";
+ }
+ if(d.phase==="review")return "Phase 3 final review (read-only) · notes reach all participants on their next turn.";
+ if(d.phase==="discuss")return "Phase 1 planning (read-only) · notes reach all participants on their next turn.";
+ return "Your note will be delivered to all participants on their next turn.";
+}
+
 function draw(animate=true){
- // Slide earlier bubbles into their new positions as the reply lands.
  const offsets=new Map();
  if(stick && animate && !matchMedia("(prefers-reduced-motion: reduce)").matches){
   for(const [key,node] of previous)if(!node.hidden)offsets.set(key,node.getBoundingClientRect().top);
  }
  if(!data)return;
- const items=playback?data.items.slice(0,pos):data.items;
+ const d=data.dialogue;
+ const staged=isStaged(d);
+ renderStageBar(d);
+ renderChannels(d);
+ const rawItems=playback?data.items.slice(0,pos):data.items;
+ const dmPair=staged && !playback ? dmPairForActiveChannel() : null;
+ const dmStep=dmPair ? d.handoffs.find(h=>h.channel===activeChannel) : null;
+ const items=(staged && !playback && activeChannel!=="all")
+  ? rawItems.filter(m=>dmStep ? m.channel===activeChannel : (m.type==="task"||m.channel===activeChannel))
+  : rawItems;
 
- const latest=items.at(-1), active=items.filter(m=>m.status==="running").at(-1);
- const stage=items.filter(m=>m.type==="ask").at(-1)?.phase;
- const turns=items.filter(m=>m.type==="ask"&&m.phase===stage).length;
+ const latest=rawItems.at(-1), active=rawItems.filter(m=>m.status==="running").at(-1);
+ const stage=rawItems.filter(m=>m.type==="ask").at(-1)?.phase;
+ const turns=rawItems.filter(m=>m.type==="ask"&&m.phase===stage).length;
  const speaking=active || latest;
+ const statusLabels={consensus:"Consensus",need_human:"Needs human",max_turns:"Max turns",stopped:"Stopped",failed:"Failed",awaiting_approval:"Awaiting approval"};
  $("title").textContent=titleOf(data);
- $("mode").textContent=(stage?phase[stage]:(turns>1||items.some(i=>i.dialogue))?"Back and forth":latest?.mode==="write"?"Hand-off":"Conversation")+(turns>0 && (!stage||stage==="review")?"  ·  Round "+turns:"");
- $("status").textContent=demo?"Demo":playback?"Replay":!online?"Offline":active?"Live":items.some(i=>i.status==="pending")?"Saving…":latest?.status==="failed"?"Failed":latest?.status==="stopped"?"Stopped":latest?.type==="note"&&!latest.seen?"Queued":items.length?"Ready":"Waiting";
- $("status").className="status "+(demo?"sample":!online?"off":active?"live":"");
- $("stop").hidden=playback||!active;$("again").hidden=playback||!canReplay(data);
+ if(data.peer){
+  const phaseBit=staged?(stageLabels[d?.phase]||d?.phase||"Staged"):"Roundtable";
+  const statusBit=(staged && d?.phase==="awaiting_approval" && d?.status==="awaiting_approval")?"":(statusLabels[d?.status]?" · "+statusLabels[d.status]:"");
+  $("mode").textContent=phaseBit+" · "+(d?.mode||"code")+" · Turn "+(d?.turn_count??0)+"/"+(d?.max_turns??"?")+statusBit;
+ }else{
+  $("mode").textContent=(stage?phaseNames[stage]:(turns>1||rawItems.some(i=>i.dialogue))?"Back and forth":latest?.mode==="write"?"Hand-off":"Conversation")+(turns>0 && (!stage||stage==="review")?"  ·  Round "+turns:"");
+ }
+ const awaiting=data.peer && (d?.status==="awaiting_approval"||d?.phase==="awaiting_approval");
+ $("status").textContent=demo?"Demo":playback?"Replay":!online?"Offline":active?"Live":awaiting?"Approval":rawItems.some(i=>i.status==="pending")?"Saving…":data.peer&&statusLabels[d?.status]?statusLabels[d.status]:latest?.status==="failed"?"Failed":latest?.status==="stopped"?"Stopped":latest?.type==="note"&&!latest.seen?"Queued":rawItems.length?"Ready":"Waiting";
+ $("status").className="status "+(demo?"sample":!online?"off":active?"live":awaiting?"await":"");
+ $("stop").hidden=playback||!(active||data.peer&&d?.status==="running");
+ $("again").hidden=playback||!canReplay(data);
  $("composer").hidden=$("hint").hidden=playback;
  $("player").hidden=!playback;
- $("hint").textContent=active&&!active.outside?"Your note reaches the host when the round ends.":"Notes wait here until the host checks in. They don’t start a new round.";
+ $("hint").textContent=hintTextFor(d,active);
+
  const oldTop=feed.scrollTop, pinned=stick, next=new Map();
- let index=0,lastPhase="";
+ let index=0,lastPhase="",lastChannel="";
  function place(key,html,enter){
   let node=previous.get(key);
   if(!node||node.source!==html){
-   const opened=Array.from(node?.querySelectorAll("details")||[],d=>d.open);
+   const opened=Array.from(node?.querySelectorAll("details")||[],det=>det.open);
    const fresh=!node||node.querySelector(".thinking")&&!html.includes('class="thinking"');
    const tmp=document.createElement("template");tmp.innerHTML=html;
    const el=tmp.content.firstElementChild;el.source=html;
-   el.querySelectorAll("details").forEach((d,i)=>d.open=!!opened[i]);
+   el.querySelectorAll("details").forEach((det,i)=>{if(opened[i])det.open=true});
    if(enter&&fresh&&animate){
     el.classList.add("fresh");
     el.addEventListener("animationend",evt=>{if(evt.target===el)el.classList.remove("fresh")},{once:true});
@@ -235,14 +752,34 @@ function draw(animate=true){
   if(chat.children[index]!==node)chat.insertBefore(node,chat.children[index]||null);
   next.set(key,node);index++;
  }
+
+ if(dmStep){
+  place("dm-banner-"+dmStep.channel,dmBannerHtml(dmStep),false);
+ }
  for(const m of items){
-  if(m.phase&&m.phase!==lastPhase){
-   if(lastPhase)place("phase"+m.key,'<div class="chapter">'+phase[m.phase]+'</div>',false);
+  if(staged && activeChannel==="all" && m.type!=="task" && m.channel && m.channel!==lastChannel){
+   const isDm=m.channel.startsWith("dm:");
+   const label=m.channel_label||stageLabels[m.stage]||m.channel;
+   const tag=isDm?'Private 1v1':m.stage==="discuss"?"Phase 1":m.stage==="review"?"Phase 3":"";
+   place("chdiv-"+m.key,'<div class="chapter '+(isDm?"dm-div":"")+'">'+icon(isDm?"lock":"hash","icon tiny")+'<span>'+esc(label)+'</span>'+(tag?'<em>'+esc(tag)+'</em>':"")+'</div>',false);
+   lastChannel=m.channel;
+  }else if(!staged && m.phase && m.phase!==lastPhase){
+   if(lastPhase)place("phase"+m.key,'<div class="chapter">'+esc(phaseNames[m.phase]||m.phase)+'</div>',false);
    lastPhase=m.phase;
   }
-  place(m.key,row(m),true);
+  place(m.key,row(m,dmPair),true);
  }
- if(!items.length)place("empty",'<div class="empty">Waiting for the first message…</div>',false);
+ const visibleCount=items.filter(i=>i.type!=="task").length;
+ if(!visibleCount && dmStep){
+  place("empty-ch",'<div class="empty ch-empty">No messages in '+esc(dmStep.channel_label||dmStep.channel)+' yet.</div>',false);
+ }else if(!items.length){
+  place("empty",'<div class="empty">Waiting for the first message…</div>',false);
+ }else if(staged && activeChannel==="group:review" && !visibleCount){
+  place("empty-rev",'<div class="empty ch-empty">Final Group Review starts automatically after all 1v1 handoffs complete.</div>',false);
+ }
+ if(awaiting && !playback){
+  place("approval-gate",approvalCardHtml(d),true);
+ }
  for(const [key,el] of previous)if(!next.has(key))el.remove();
  previous=next;
  for(const [key,el] of next)el.classList.toggle("last",key===speaking?.key && (playing||!!active));
@@ -254,9 +791,10 @@ function draw(animate=true){
   if(!el||el.hidden||el.classList.contains("thinking"))continue;
   const delta=top-el.getBoundingClientRect().top;
   if(Math.abs(delta)>2 && Math.abs(delta)<feed.clientHeight)
-   el.animate([{translate:"0 "+delta+"px"},{translate:"0 0"}],{duration:380,easing:"cubic-bezier(.22,.8,.25,1)"});
+   el.animate([{translate:"0 "+delta+"px"},{translate:"0 0"}],{duration:360,easing:"cubic-bezier(.22,.8,.25,1)"});
  }
 }
+
 function controls(){
  const n=data.items.length;
  $("play").innerHTML=icon(playing?"pause":pos===n?"replay":"play");
@@ -291,7 +829,7 @@ $("seek").oninput=e=>seek(+e.target.value);
 $("speed").onclick=()=>{speed=({1:1.5,1.5:2,2:.5,.5:.75,.75:1})[speed];$("speed").textContent=speed+"×";schedule()};
 $("again").onclick=replay;
 $("exitPlay").onclick=()=>demo?openRooms():selectRoom(current);
-// Draw a static character landscape in the margins. This is plain preformatted text.
+
 function typesetMargins(){
  const columns=224, height=50, ramp="  ..::--=+*#%@";
  const lines=[];
@@ -376,10 +914,13 @@ function listRooms(){
  const query=$("search").value.trim().toLowerCase();
  const fragment=document.createDocumentFragment();
  for(const r of rooms){
-  if(![r.name,r.title,r.host,...r.seats].join(" ").toLowerCase().includes(query))continue;
+  if(![r.name,r.title,r.host,...r.seats,r.workflow,r.phase].join(" ").toLowerCase().includes(query))continue;
   const button=document.createElement("button");
+  button.type="button";
   button.className=r.id===current?"selected":"";
-  button.innerHTML=(r.working.length?'<i class="liveDot"></i>':"")+esc(titleOf(r))+"<small>"+[r.host||"host",...r.seats].map(k=>names[seat(k)]).join(" · ")+" &nbsp; "+esc(new Date(r.changed*1000).toLocaleDateString())+"</small>";
+  const dot=r.working.length?'<i class="liveDot"></i>':r.status==="awaiting_approval"?'<i class="awaitDot"></i>':"";
+  const wfTag=r.workflow==="staged"?'<span class="room-tag">Staged</span>':"";
+  button.innerHTML='<span class="room-title-row">'+dot+'<span class="room-name">'+esc(titleOf(r))+'</span>'+wfTag+'</span><small>'+(r.host?[r.host,...r.seats]:r.seats).map(k=>names[seat(k)]).join(" · ")+" &nbsp; "+esc(new Date(r.changed*1000).toLocaleDateString())+"</small>";
   button.onclick=()=>selectRoom(r.id);fragment.append(button);
  }
  if(!fragment.childNodes.length)fragment.append(query?"No matches":"No rooms yet");
@@ -398,22 +939,34 @@ $("close").onclick=()=>$("drawer").close();
 $("sampleBtn").onclick=()=>selectRoom("",true);
 $("drawer").onclick=e=>{if(e.clientX>$("drawer").getBoundingClientRect().right)$("drawer").close()};
 const drafts=new Map();
-function selectRoom(id,isDemo=false,replayOnLoad=false){
+function selectRoom(id,isDemo=false,replayOnLoad=false,initialChannel="all"){
  autoReplay=replayOnLoad;
-
  if(current)drafts.set(current,$("note").value);
- epoch++;current=id;busy=false;armedUntil=0;$("stop").textContent="Stop";$("drawer").close();clearTimeout(timer);
+ epoch++;current=id;activeChannel=initialChannel||"all";channelSignature="";
+ busy=false;armedUntil=0;$("stop").textContent="Stop";$("drawer").close();clearTimeout(timer);
  $("note").value=drafts.get(id)||"";$("note").oninput();
  version="";data=null;online=true;demo=isDemo;playback=playing=false;stick=true;previous.clear();chat.replaceChildren();
+ $("workflowChrome").hidden=true;
  for(const k of ["again","composer","hint","stop","player","jump","toast"])$(k).hidden=true;
- history.replaceState(null,"",demo?(location.search.includes("camera")?"?demo=1&camera=1":"?demo=1"):id?"?room="+encodeURIComponent(id)+(autoReplay?"&replay=1":"")+(document.body.classList.contains("focus")||location.search.includes("camera")?"&camera=1":""):"/");
+ const url=new URL(location.href);
+ url.search="";
+ if(demo){url.searchParams.set("demo","1")}
+ else if(id){
+  url.searchParams.set("room",id);
+  if(autoReplay)url.searchParams.set("replay","1");
+  if(activeChannel!=="all")url.searchParams.set("channel",activeChannel);
+ }
+ if(document.body.classList.contains("focus"))url.searchParams.set("camera","1");
+ if(theme!=="paper")url.searchParams.set("theme",theme);
+ if(scale!==100)url.searchParams.set("size",scale);
+ history.replaceState(null,"",url.pathname+url.search);
  refreshReading();
  if(demo){data=sample;replay();return}
  $("title").textContent=id?"Opening room…":"Council Live";$("mode").textContent="";
  $("status").textContent=id?"Connecting":"Ready";$("status").className="status";
  if(id)loadRoom();
  else{
-  chat.innerHTML='<div class="empty">Start a Council conversation to see it here.<button id="demo">Play the demo</button></div>';
+  chat.innerHTML='<div class="empty">Start a Council conversation to see it here.<button type="button" id="demo">Play the demo</button></div>';
   $("demo").onclick=()=>selectRoom("",true);
  }
 }
@@ -434,12 +987,13 @@ async function loadRoom(){
   if(!data)$("title").textContent=e.message==="no such room"?"Waiting for room…":"Reconnecting…";
  }finally{if(epoch===request)busy=false}
 }
+
 const challengeDialog=$("challengeDialog");
 function showContext(context){
  const {selected,discussion,omitted}=context;
  const label=entry=>"Speaker "+entry.speaker+(entry.phase?" · "+entry.phase:"");
  $("claimLabel").textContent=label(selected);
- $("claim").innerHTML=format(selected.text);
+ $("claim").innerHTML=formatInline(selected.text);
  const n=discussion.length;
  $("challengeContext").hidden=!n;
  if(!n)return;
@@ -454,7 +1008,7 @@ function showContext(context){
  for(const item of discussion){
   const title=document.createElement("strong"), words=document.createElement("div");
   title.textContent=label(item);
-  words.innerHTML=format(item.text);
+  words.innerHTML=formatInline(item.text);
   turns.append(title,words);
  }
 }
@@ -463,6 +1017,14 @@ $("challengeContext").ontoggle=()=>{
 };
 let challengeTarget=null, offer=null, checking=0, sending=false;
 chat.addEventListener("click",async e=>{
+ const copyCmd=e.target.closest(".ap-copy");
+ if(copyCmd){copyText(copyCmd.dataset.copyCmd||"",copyCmd);return}
+ const copyCode=e.target.closest(".copy-code");
+ if(copyCode){
+  const code=copyCode.closest(".codeblock")?.querySelector("pre code");
+  if(code)copyText(code.textContent||"",copyCode);
+  return;
+ }
  const button=e.target.closest(".challenge");
  if(!button||!current||playback)return;
  challengeTarget=data.items.find(item=>item.key===button.dataset.key)?.challenge;
@@ -471,7 +1033,7 @@ chat.addEventListener("click",async e=>{
  offer=null;
  $("claimSpeaker").textContent=challengeTarget.speaker;
  $("claimLabel").textContent="";
- $("claim").innerHTML=format(challengeTarget.quote);
+ $("claim").innerHTML=formatInline(challengeTarget.quote);
  $("challengeContext").open=false;
  $("challengeContext").hidden=true;
  $("contextTurns").replaceChildren();
@@ -558,16 +1120,17 @@ async function start(){
  theme=args.has("sky")?"sky":themes.includes(args.get("theme"))?args.get("theme"):"paper";
  const size=Number(args.get("size"));
  if(size>=90 && size<=150 && size%10===0)scale=size;
+ const initCh=args.get("channel")||"all";
  refreshReading();
  if(args.has("demo")){
   selectRoom("",true);
   if(args.has("camera"))camera();
  }
  else if(args.has("room")){
-  selectRoom(args.get("room"),false,args.has("replay"));
+  selectRoom(args.get("room"),false,args.has("replay"),initCh);
   if(args.has("camera"))camera();
  }
- else{await loadRooms();if(!epoch)selectRoom(rooms[0]?.id||"")}
+ else{await loadRooms();if(!epoch)selectRoom(rooms[0]?.id||"",false,false,initCh)}
  setInterval(loadRoom,900);
  setInterval(async()=>{
   if(!current&&!demo){await loadRooms();if(!current&&!demo&&rooms.length)selectRoom(rooms[0].id)}

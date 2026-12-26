@@ -176,9 +176,9 @@ Guests still do not see each other's answers unless you put them in a brief, and
 
 ## Files in this skill
 
-- `scripts/ask.py` and `scripts/runner.py`: the two runners. Standard library only, Python 3.10+.
+- `scripts/ask.py`, `scripts/runner.py`, and `scripts/dialogue.py`: the free-form runner, plan-bound runner, and 3-agent CLI orchestrator (defaults to a 3-phase staged workflow: read-only `discuss` -> approval gate -> sequential 1v1 `handoff` -> cold `review`; `--workflow roundtable` keeps the flat group chat). Standard library only, Python 3.10+.
 - `scripts/watch.py`, `scripts/challenge.py` and `scripts/watch/` provide the local viewer. Only a confirmed challenge invokes a reviewer through `ask.py`.
 - `seats/`: one card per seat, with what it can and cannot do, what a brief to it needs, and what was verified live.
-- `levels/`: back and forth, hand-off, loop. Read one only when you go past an Ask.
+- `levels/`: back and forth, hand-off, loop, and [peer dialogue](levels/peer-dialogue.md). Read one only when you go past an Ask.
 - `references/`: the plan-bound runner's commands, limits and compatibility notes.
 - `formats/`: the glossary and decision-record formats the Loop uses.

@@ -828,6 +828,8 @@ def work(a):
             meta["room"] = slug(a.room or run_dir.name)
         if a.back_and_forth:
             meta["dialogue"] = True
+        if a.peer_mode:
+            meta["peer_mode"] = True
         if not a.standalone:
             join_room(meta["room"], run_dir, a.host)
         else:
@@ -895,6 +897,8 @@ def work(a):
                  "model": r.get("model"), "model_source": r.get("model_source"), "usage": r.get("usage"),
                  "tools_used": r.get("tools_used"), "note": r.get("note"), "verdict": verdict,
                  "answer": str(files["answer"]) if has_answer else None}
+        if a.peer_turn is not None:
+            entry["peer_turn"] = a.peer_turn
         meta["rounds"].append(entry)
         write_meta(meta_path, meta)
     finally:
@@ -918,7 +922,8 @@ def work(a):
             "guest_setup": guest_setup(a),
             "seconds": entry["seconds"], "usage": entry["usage"],
             "note": entry["note"], "warning": warning, "error": error,
-            "room": meta["room"], "user_notes": None if a.standalone else (take_notes(meta["room"]) or None)}
+            "room": meta["room"],
+            "user_notes": None if (a.standalone or a.no_take_notes) else (take_notes(meta["room"]) or None)}
 
 
 NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Antigravity (Gemini)"}
@@ -997,6 +1002,9 @@ def main(argv=None):
     ap.add_argument("--windows-claude-login", action=argparse.BooleanOptionalAction,
                     help="Override the saved Windows login preference for this standalone Claude review.")
     ap.add_argument("--back-and-forth", action="store_true", help="Label this conversation in Watch from round one.")
+    ap.add_argument("--peer-mode", action="store_true", help="Mark this run as part of a multi-agent peer dialogue.")
+    ap.add_argument("--peer-turn", type=int, help="Global sequential turn number within a peer dialogue.")
+    ap.add_argument("--no-take-notes", action="store_true", help="Leave queued room notes in inbox/ for dialogue.py to broadcast.")
     ap.add_argument("--notes", action="store_true", help="Collect queued notes for --room without calling a guest.")
     ap.add_argument("--say", help="file holding a message of your own to post in the room (your take, your verdict). "
                                   "No guest is called. Needs --room or --run-dir.")

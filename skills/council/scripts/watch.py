@@ -255,7 +255,46 @@ def formal_turn(folder, index, info):
          "review": review or None}]
 
 
-def run_rounds(folder, index):
+def active_channel_info(dialogue):
+    """Return channel metadata for the currently active phase or step of a dialogue."""
+    if not isinstance(dialogue, dict):
+        return None
+    workflow = dialogue.get("workflow") or "roundtable"
+    seats = list(dialogue.get("seats") or [])
+    if workflow != "staged":
+        return {"stage": "roundtable", "channel": "group", "channel_label": "Group Chat",
+                "step_index": None, "pair": None, "visible_to": seats}
+    phase = dialogue.get("phase") or "discuss"
+    if phase in ("discuss", "awaiting_approval"):
+        return {"stage": "discuss", "channel": "group:discuss", "channel_label": "Group Discussion",
+                "step_index": None, "pair": None, "visible_to": seats}
+    if phase == "handoff":
+        handoffs = [h for h in (dialogue.get("handoffs") or []) if isinstance(h, dict)]
+        idx = dialogue.get("current_handoff_index")
+        if isinstance(idx, int) and 0 <= idx < len(handoffs):
+            step = handoffs[idx]
+            pair = step.get("pair") or ([step.get("from"), step.get("to")] if step.get("from") and step.get("to") else [])
+            from_name = NAMES.get(pair[0], pair[0]) if len(pair) >= 1 else ""
+            to_name = NAMES.get(pair[1], pair[1]) if len(pair) >= 2 else ""
+            label = step.get("channel_label") or f"Step {step.get('index', idx + 1)} · {from_name} ↔ {to_name}"
+            ch = step.get("channel") or f"dm:step-{step.get('index', idx + 1)}:{'-'.join(pair)}"
+            return {"stage": "handoff", "channel": ch, "channel_label": label,
+                    "step_index": step.get("index", idx + 1), "pair": pair, "visible_to": pair}
+    return {"stage": "review", "channel": "group:review", "channel_label": "Final Group Review",
+            "step_index": None, "pair": None, "visible_to": seats}
+
+
+def apply_channel_fields(item, source):
+    """Attach channel/stage metadata without colliding with Loop's `phase` key."""
+    if not isinstance(source, dict):
+        return item
+    for key in ("stage", "channel", "channel_label", "step_index", "pair", "visible_to"):
+        if source.get(key) is not None:
+            item[key] = source[key]
+    return item
+
+
+def run_rounds(folder, index, peer_events=None, unique_seat_turns=None, active_turn=None, default_channel=None):
     """The rounds of one conversation as chat items: the host's brief, then the guest's turn."""
     formal = read_json(folder / "watch.json")
     if isinstance(formal, dict) and formal.get("mode") in ("review", "build", "inspect") and "at" in formal and "seat" in formal:
@@ -265,6 +304,10 @@ def run_rounds(folder, index):
     done = meta.get("rounds") if isinstance(meta.get("rounds"), list) else []
     live = round_running(folder)
     finalizing = not live and round_running(folder, "host.pid")
+    is_peer = bool(meta.get("peer_mode"))
+    folder_key = folder.resolve().as_posix()
+    peer_events = peer_events or {}
+    unique_seat_turns = unique_seat_turns or {}
     items, number = [], 1
     while (folder / f"r{number}-brief.md").is_file():
         record = next((r for r in done if isinstance(r, dict) and r.get("round") == number), None) or {}
@@ -276,15 +319,52 @@ def run_rounds(folder, index):
             pass
         steps, model = parse_events(folder / f"r{number}-events.jsonl", seat)
         status = ("done" if record.get("ok") else "failed") if record else ("running" if live else "pending" if finalizing else "stopped")
-        items.append({"type": "ask", "key": f"{index}-b{number}", "at": started, "to": seat, "n": number,
-                      "text": read_text(brief), "dialogue": meta.get("dialogue"), "mode": record.get("mode")})
-        items.append({"type": "turn", "key": f"{index}-a{number}", "reply_to": f"{index}-b{number}",
-                      "at": started + 0.001, "seat": seat,
-                      "run": index, "status": status, "steps": steps, "started": started,
-                      "answer": read_text(folder / f"r{number}-answer.md"),
-                      "verdict": record.get("verdict"), "seconds": record.get("seconds"),
-                      "error": record.get("error"), "warning": record.get("warning"), "usage": record.get("usage"),
-                      "model": record.get("model") or model or meta.get("model")})
+        if is_peer:
+            ev = peer_events.get((folder_key, number)) or {}
+            if not ev and record.get("peer_turn") is not None:
+                ev = unique_seat_turns.get((seat, record.get("peer_turn"))) or {}
+            active_match = {}
+            if not ev and status in ("running", "pending") and isinstance(active_turn, dict):
+                active_dir = active_turn.get("run_dir")
+                same_dir = False
+                if active_dir:
+                    try:
+                        same_dir = Path(active_dir).resolve().as_posix() == folder_key
+                    except OSError:
+                        same_dir = False
+                if same_dir or (not active_dir and active_turn.get("seat") == seat):
+                    active_match = active_turn
+            meta_src = ev or active_match or default_channel or {}
+            turn_item = {
+                "type": "turn", "key": f"{index}-a{number}", "reply_to": f"{index}-b{number}",
+                "at": ev.get("at") or (started + 0.001), "seat": seat, "peer": True,
+                "peer_turn": record.get("peer_turn") or ev.get("peer_turn") or active_match.get("peer_turn"),
+                "status_tag": ev.get("status_tag"),
+                "next_seat": ev.get("next_seat"),
+                "files_changed": ev.get("files_changed"),
+                "written_files": ev.get("written_files") if ev.get("written_files") is not None else [],
+                "rejected_files": ev.get("rejected_files") if ev.get("rejected_files") is not None else [],
+                "checkpoint": ev.get("checkpoint"),
+                "run": index, "status": status, "steps": steps, "started": started,
+                "answer": read_text(folder / f"r{number}-answer.md"),
+                "verdict": record.get("verdict"), "seconds": record.get("seconds"),
+                "error": record.get("error"), "warning": record.get("warning"), "usage": record.get("usage"),
+                "model": record.get("model") or model or meta.get("model"),
+            }
+            if ev.get("seq") is not None:
+                turn_item["seq"] = ev["seq"]
+            apply_channel_fields(turn_item, meta_src)
+            items.append(turn_item)
+        else:
+            items.append({"type": "ask", "key": f"{index}-b{number}", "at": started, "to": seat, "n": number,
+                          "text": read_text(brief), "dialogue": meta.get("dialogue"), "mode": record.get("mode")})
+            items.append({"type": "turn", "key": f"{index}-a{number}", "reply_to": f"{index}-b{number}",
+                          "at": started + 0.001, "seat": seat,
+                          "run": index, "status": status, "steps": steps, "started": started,
+                          "answer": read_text(folder / f"r{number}-answer.md"),
+                          "verdict": record.get("verdict"), "seconds": record.get("seconds"),
+                          "error": record.get("error"), "warning": record.get("warning"), "usage": record.get("usage"),
+                          "model": record.get("model") or model or meta.get("model")})
         number += 1
     return seat, items
 
@@ -384,12 +464,13 @@ def challenge_items(job):
     at = mtime(job / "request.json")
     active = round_running(job, "watch.pid") or round_running(job / "run")
     status = "done" if result.get("answer") else "failed" if result else "running" if active else "stopped"
-    return [
-        {"type": "note", "at": at, "key": job.name + "-invite", "target": request["target"],
-         "text": request["concern"], "invited": request["seat"], "fallback": request["fallback"]},
-        {"type": "turn", "at": at + 0.001, "key": job.name + "-check", "seat": request["seat"],
-         "outside": True, "fallback": request["fallback"], "status": status, **result},
-    ]
+    invite = {"type": "note", "at": at, "key": job.name + "-invite", "target": request["target"],
+              "text": request["concern"], "invited": request["seat"], "fallback": request["fallback"]}
+    reply = {"type": "turn", "at": at + 0.001, "key": job.name + "-check", "seat": request["seat"],
+             "outside": True, "fallback": request["fallback"], "status": status, **result}
+    apply_channel_fields(invite, request)
+    apply_channel_fields(reply, request)
+    return [invite, reply]
 
 
 # Bind the provider and exact preview to one confirmation. Later turns cannot enter the call.
@@ -397,13 +478,15 @@ offers = {}
 offer_lock = threading.Lock()
 
 
-def offer_challenge(folder, target, route, context):
+def offer_challenge(folder, target, route, context, channel_meta=None):
     token = secrets.token_hex(16)
     now = time.monotonic()
+    payload = {**route, "context": context}
+    apply_channel_fields(payload, channel_meta)
     with offer_lock:
         for key in [k for k, entry in offers.items() if entry[0] < now]:
             del offers[key]
-        offers[token] = (now + 300, folder, target, {**route, "context": context})
+        offers[token] = (now + 300, folder, target, payload)
     return token
 
 
@@ -423,15 +506,204 @@ def start_challenge(folder, target, token, concern):
     return True
 
 
+def build_channels(dialogue, items, active_turn, active_ch):
+    """Build ordered unique channel descriptors for the Watch UI tab bar."""
+    workflow = dialogue.get("workflow") or "roundtable"
+    phase = dialogue.get("phase") or ("discuss" if workflow == "staged" else "roundtable")
+    status = dialogue.get("status")
+    active_id = (active_turn.get("channel") if isinstance(active_turn, dict) and status == "running" else None) \
+        or (active_ch.get("channel") if active_ch else None)
+    ordered = []
+    by_id = {}
+
+    def ensure(ch_id, label, stage, pair=None, step_status=None, step_index=None):
+        if not ch_id:
+            return
+        if ch_id not in by_id:
+            entry = {
+                "id": ch_id,
+                "label": label or ch_id,
+                "stage": stage or "roundtable",
+                "count": 0,
+                "active": ch_id == active_id,
+                "pair": list(pair) if pair else None,
+                "status": step_status,
+                "step_index": step_index,
+            }
+            by_id[ch_id] = entry
+            ordered.append(entry)
+        else:
+            existing = by_id[ch_id]
+            if label and existing["label"] == existing["id"]:
+                existing["label"] = label
+            if pair and not existing["pair"]:
+                existing["pair"] = list(pair)
+            if step_status and not existing["status"]:
+                existing["status"] = step_status
+            if step_index is not None and existing["step_index"] is None:
+                existing["step_index"] = step_index
+
+    if workflow == "staged":
+        discuss_status = "done" if phase in ("handoff", "review", "done") else (
+            "awaiting_approval" if phase == "awaiting_approval" else status)
+        ensure("group:discuss", "Group Discussion", "discuss", step_status=discuss_status)
+        for step in dialogue.get("handoffs") or []:
+            if not isinstance(step, dict):
+                continue
+            pair = step.get("pair") or ([step.get("from"), step.get("to")] if step.get("from") and step.get("to") else [])
+            from_name = NAMES.get(pair[0], pair[0]) if len(pair) >= 1 else ""
+            to_name = NAMES.get(pair[1], pair[1]) if len(pair) >= 2 else ""
+            label = step.get("channel_label") or f"Step {step.get('index', '')} · {from_name} ↔ {to_name}"
+            ch_id = step.get("channel") or f"dm:step-{step.get('index', 1)}:{'-'.join(pair)}"
+            ensure(ch_id, label, "handoff", pair=pair, step_status=step.get("status"), step_index=step.get("index"))
+        if phase in ("review", "done") or any(i.get("channel") == "group:review" for i in items):
+            review_status = "done" if phase == "done" and status == "consensus" else (
+                status if phase == "review" else None)
+            ensure("group:review", "Final Group Review", "review", step_status=review_status)
+    else:
+        ensure("group", "Group Chat", "roundtable", step_status=status)
+
+    for item in items:
+        if item.get("type") == "task":
+            continue
+        ch_id = item.get("channel")
+        if ch_id:
+            ensure(ch_id, item.get("channel_label"), item.get("stage"),
+                   pair=item.get("pair"), step_index=item.get("step_index"))
+            by_id[ch_id]["count"] += 1
+    return ordered
+
+
 def room_state(folder):
     about = read_json(folder / "room.json") or {}
+    dialogue = read_json(folder / "dialogue.json")
+    is_peer = isinstance(dialogue, dict) or about.get("mode") == "peer"
+    workflow = (dialogue.get("workflow") or "roundtable") if isinstance(dialogue, dict) else None
+    phase = (dialogue.get("phase") or ("discuss" if workflow == "staged" else "roundtable")) if isinstance(dialogue, dict) else None
+    active_turn = dialogue.get("active_turn") if isinstance(dialogue, dict) and isinstance(dialogue.get("active_turn"), dict) else None
+    active_ch = active_channel_info(dialogue) if isinstance(dialogue, dict) else None
+    default_ch = {"stage": "roundtable", "channel": "group", "channel_label": "Group Chat",
+                  "visible_to": list(dialogue.get("seats") or [])} if isinstance(dialogue, dict) and workflow != "staged" else active_ch
+
+    peer_events = {}
+    seat_turn_counts = {}
+    seat_turn_events = {}
+    human_by_file = {}
+    human_by_text = {}
+    system_events = []
+    human_events = []
+    if isinstance(dialogue, dict):
+        for ev in dialogue.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            if ev_type == "turn":
+                if ev.get("run_dir") and ev.get("round") is not None:
+                    try:
+                        peer_events[(Path(ev["run_dir"]).resolve().as_posix(), ev["round"])] = ev
+                    except OSError:
+                        pass
+                if ev.get("seat") and ev.get("peer_turn") is not None:
+                    key = (ev["seat"], ev["peer_turn"])
+                    seat_turn_counts[key] = seat_turn_counts.get(key, 0) + 1
+                    seat_turn_events[key] = ev
+            elif ev_type == "human_note":
+                human_events.append(ev)
+                if ev.get("source_file"):
+                    human_by_file[ev["source_file"]] = ev
+                # Only allow text-matching fallback when source_file isn't explicitly null (--message CLI note).
+                if "source_file" not in ev or ev.get("source_file"):
+                    norm = str(ev.get("text") or "").strip()
+                    if norm:
+                        human_by_text.setdefault(norm, []).append(ev)
+            elif ev_type == "system":
+                system_events.append(ev)
+    unique_seat_turns = {k: v for k, v in seat_turn_events.items() if seat_turn_counts.get(k) == 1}
+
     items, seats = [], []
+    if isinstance(dialogue, dict):
+        for s in dialogue.get("seats") or []:
+            if s not in seats:
+                seats.append(s)
+        handoff_list = [h for h in (dialogue.get("handoffs") or []) if isinstance(h, dict)]
+        items.append({
+            "type": "task", "key": "peer-task", "at": 0,
+            "text": dialogue.get("task", ""),
+            "workspace": dialogue.get("workspace"),
+            "mode": dialogue.get("mode"),
+            "workflow": workflow,
+            "phase": phase,
+            "plan_file": dialogue.get("plan_file") or "COUNCIL_PLAN.md",
+            "plan_sha256": dialogue.get("plan_sha256"),
+            "created_in_discuss": dialogue.get("created_in_discuss") or [],
+            "handoffs": [
+                {"index": h.get("index"), "channel": h.get("channel"), "channel_label": h.get("channel_label"),
+                 "from": h.get("from"), "to": h.get("to"), "pair": h.get("pair"),
+                 "title": h.get("title") or "", "status": h.get("status") or "pending",
+                 "turn_count": h.get("turn_count", 0),
+                 "max_turns": h.get("max_turns", dialogue.get("handoff_max_turns", 6))}
+                for h in handoff_list
+            ],
+            "seats": dialogue.get("seats") or [],
+            "status": dialogue.get("status"),
+            "turn_count": dialogue.get("turn_count", 0),
+            "max_turns": dialogue.get("max_turns", 0),
+        })
     for run in room_runs(folder):
         # New runs may sort before existing ones. Keep keys stable for open details and animations.
-        seat, rounds = run_rounds(run, hashlib.sha256(str(run).encode()).hexdigest()[:16])
+        seat, rounds = run_rounds(
+            run,
+            hashlib.sha256(str(run).encode()).hexdigest()[:16],
+            peer_events=peer_events,
+            unique_seat_turns=unique_seat_turns,
+            active_turn=active_turn,
+            default_channel=default_ch,
+        )
         items += rounds
         if rounds and seat not in seats:
             seats.append(seat)
+
+    # Synthesize a live bubble when active_turn is recorded before rN-brief.md hits disk.
+    if isinstance(dialogue, dict) and active_turn and dialogue.get("status") == "running" and active_turn.get("seat"):
+        a_seat = active_turn["seat"]
+        a_ch = active_turn.get("channel")
+        a_turn = active_turn.get("peer_turn")
+        a_dir = active_turn.get("run_dir")
+        a_dir_norm = None
+        if a_dir:
+            try:
+                a_dir_norm = Path(a_dir).resolve().as_posix()
+            except OSError:
+                a_dir_norm = None
+        matched = False
+        for it in items:
+            if it.get("type") != "turn":
+                continue
+            if it.get("status") in ("running", "pending") and it.get("seat") == a_seat and (not a_ch or it.get("channel") == a_ch):
+                matched = True
+                break
+            if a_turn is not None and it.get("seat") == a_seat and it.get("peer_turn") == a_turn and it.get("channel") == a_ch:
+                matched = True
+                break
+        if not matched:
+            synth = {
+                "type": "turn",
+                "key": f"active-{a_seat}-{a_ch or 'g'}-{a_turn or 0}",
+                "at": time.time(),
+                "seat": a_seat,
+                "peer": True,
+                "peer_turn": a_turn,
+                "status": "running",
+                "steps": [],
+                "started": time.time(),
+                "answer": "",
+                "run_dir": a_dir_norm,
+            }
+            apply_channel_fields(synth, active_turn)
+            items.append(synth)
+            if a_seat not in seats:
+                seats.append(a_seat)
+
     if not is_run(folder):
         for message in folder.glob("host-*.md"):
             items.append({"type": "host", "key": message.name, "at": mtime(message), "text": read_text(message)})
@@ -441,22 +713,139 @@ def room_state(folder):
             item["challenge"] = target
     for job in challenge_jobs(folder):
         items.extend(challenge_items(job))
+
+    matched_human_seqs = set()
     for seen, notes in ((False, folder / "inbox"), (True, folder / "inbox" / "seen")):
         if notes.is_dir():
             for note in notes.glob("*.md"):
                 if note.name.endswith("-opinion.md"):
                     continue  # already rendered as its own reply
+                note_text = read_text(note, 20_000)
                 entry = {"type": "note", "key": note.name, "at": mtime(note), "seen": seen,
-                         "text": read_text(note, 20_000)}
+                         "text": note_text}
                 if note.name.endswith("-challenge.md"):
                     payload = read_json(note)
                     if isinstance(payload, dict) and isinstance(payload.get("target"), dict):
                         entry.update(target=payload["target"], text=payload.get("concern") or "")
+                elif isinstance(dialogue, dict):
+                    if seen:
+                        matched_ev = human_by_file.get(note.name)
+                        if not matched_ev and note_text is not None:
+                            bucket = human_by_text.get(note_text.strip()) or []
+                            while bucket:
+                                candidate = bucket.pop(0)
+                                cand_seq = candidate.get("seq")
+                                if cand_seq is None or cand_seq not in matched_human_seqs:
+                                    matched_ev = candidate
+                                    break
+                        if matched_ev:
+                            if matched_ev.get("seq") is not None:
+                                matched_human_seqs.add(matched_ev["seq"])
+                                entry["seq"] = matched_ev["seq"]
+                            if matched_ev.get("at"):
+                                entry["at"] = matched_ev["at"]
+                            apply_channel_fields(entry, matched_ev)
+                        elif default_ch:
+                            apply_channel_fields(entry, default_ch)
+                    elif active_ch:
+                        apply_channel_fields(entry, active_ch)
                 items.append(entry)
-    items.sort(key=lambda item: item["at"])
+
+    # Surface --message human notes (source_file is null) and any unmatched human_note events.
+    for idx, ev in enumerate(human_events):
+        seq = ev.get("seq")
+        if seq is not None and seq in matched_human_seqs:
+            continue
+        if ev.get("source_file") and ev["source_file"] in {i.get("key") for i in items if i.get("type") == "note"}:
+            continue
+        note_item = {
+            "type": "note",
+            "key": f"human-{seq if seq is not None else idx}",
+            "at": ev.get("at") or 0,
+            "seen": True,
+            "text": ev.get("text") or "",
+            "source": "message" if not ev.get("source_file") else "inbox",
+        }
+        if seq is not None:
+            note_item["seq"] = seq
+        apply_channel_fields(note_item, ev)
+        items.append(note_item)
+
+    # Render system notices from dialogue.json["events"].
+    for idx, ev in enumerate(system_events):
+        seq = ev.get("seq")
+        sys_item = {
+            "type": "system",
+            "key": f"sys-{seq if seq is not None else idx}",
+            "at": ev.get("at") or 0,
+            "text": ev.get("text") or ev.get("message") or "",
+            "kind": ev.get("kind") or "notice",
+        }
+        if seq is not None:
+            sys_item["seq"] = seq
+        apply_channel_fields(sys_item, ev)
+        items.append(sys_item)
+
+    items.sort(key=lambda item: (item.get("at") or 0,
+                                 0 if item.get("seq") is not None else 1,
+                                 item.get("seq") or 0,
+                                 item.get("peer_turn") or 0))
     working = [i["seat"] for i in items if i["type"] == "turn" and i["status"] == "running"]
-    return {"name": about.get("name") or folder.name, "host": about.get("host"), "seats": seats,
-            "items": items, "working": working}
+    out = {"name": about.get("name") or folder.name, "host": about.get("host"), "seats": seats,
+           "items": items, "working": working}
+    if is_peer:
+        out["peer"] = True
+    if isinstance(dialogue, dict):
+        review_state = dialogue.get("review_state") if isinstance(dialogue.get("review_state"), dict) else {}
+        handoffs_summary = []
+        for step in dialogue.get("handoffs") or []:
+            if not isinstance(step, dict):
+                continue
+            pair = step.get("pair") or ([step.get("from"), step.get("to")] if step.get("from") and step.get("to") else [])
+            handoffs_summary.append({
+                "index": step.get("index"),
+                "channel": step.get("channel"),
+                "channel_label": step.get("channel_label"),
+                "from": step.get("from"),
+                "to": step.get("to"),
+                "pair": list(pair),
+                "title": step.get("title") or "",
+                "goal": step.get("goal") or "",
+                "deliverables": step.get("deliverables") or [],
+                "acceptance": step.get("acceptance") or "",
+                "status": step.get("status") or "pending",
+                "turn_count": step.get("turn_count", 0),
+                "max_turns": step.get("max_turns", dialogue.get("handoff_max_turns", 6)),
+                "summary": step.get("summary"),
+                "checkpoints": step.get("checkpoints") or [],
+                "files_changed_cumulative": step.get("files_changed_cumulative") or [],
+            })
+        out["dialogue"] = {
+            "room": dialogue.get("room") or folder.name,
+            "mode": dialogue.get("mode"),
+            "workspace": dialogue.get("workspace"),
+            "seats": dialogue.get("seats") or [],
+            "status": dialogue.get("status"),
+            "stop_reason": dialogue.get("stop_reason"),
+            "turn_count": dialogue.get("turn_count", 0),
+            "max_turns": dialogue.get("max_turns", 0),
+            "workflow": workflow,
+            "phase": phase,
+            "plan_file": dialogue.get("plan_file") or "COUNCIL_PLAN.md",
+            "plan_sha256": dialogue.get("plan_sha256"),
+            "created_in_discuss": dialogue.get("created_in_discuss") or [],
+            "discuss_turn_count": dialogue.get("discuss_turn_count", 0),
+            "discuss_max_turns": dialogue.get("discuss_max_turns", 9),
+            "current_handoff_index": dialogue.get("current_handoff_index", 0),
+            "handoffs": handoffs_summary,
+            "handoffs_locked": bool(dialogue.get("handoffs_locked")),
+            "auto_handoff": bool(dialogue.get("auto_handoff")),
+            "review_turn_count": review_state.get("turn_count", 0),
+            "review_max_turns": review_state.get("max_turns", dialogue.get("review_max_turns", 6)),
+            "active_turn": active_turn,
+            "channels": build_channels(dialogue, items, active_turn, active_ch),
+        }
+    return out
 
 
 def stamp(folder):
@@ -484,8 +873,17 @@ def stamp(folder):
 
 def room_summary(folder):
     about = read_json(folder / "room.json") or {}
+    dialogue = read_json(folder / "dialogue.json")
     runs = room_runs(folder)
     seats, working, changed, title, verdict = [], [], mtime(folder), "", None
+    if isinstance(dialogue, dict):
+        for s in dialogue.get("seats") or []:
+            if s not in seats:
+                seats.append(s)
+        task_lines = [l.strip("# ").strip() for l in str(dialogue.get("task") or "").splitlines() if l.strip()]
+        if task_lines:
+            title = task_lines[0]
+        changed = max(changed, mtime(folder / "dialogue.json"))
     for run in runs:
         meta = read_json(run / "watch.json") or read_json(run / "meta.json") or {}
         seat = meta.get("seat") or "guest"
@@ -500,7 +898,7 @@ def room_summary(folder):
         done = meta.get("rounds") if isinstance(meta.get("rounds"), list) else []
         if done and isinstance(done[-1], dict) and done[-1].get("verdict"):
             verdict = done[-1]["verdict"]
-    if runs:
+    if not title and runs:
         first = (read_text(runs[0] / "r1-brief.md", 600) or "").strip().splitlines()
         title = next((l.strip("# ").strip() for l in first if l.strip()), "")
     for job in challenge_jobs(folder):
@@ -510,13 +908,28 @@ def room_summary(folder):
                 working.append(item["seat"])
     for extra in list(folder.glob("host-*.md")) + list((folder / "inbox").glob("*.md")):
         changed = max(changed, mtime(extra))
-    return {"id": folder.resolve().relative_to(ROOT.resolve()).as_posix() or ".", "name": about.get("name") or folder.name,
-            "title": title[:110], "seats": seats, "host": about.get("host"), "working": working,
-            "verdict": verdict, "changed": changed}
+    out_summary = {"id": folder.resolve().relative_to(ROOT.resolve()).as_posix() or ".", "name": about.get("name") or folder.name,
+                   "title": title[:110], "seats": seats, "host": about.get("host"), "working": working,
+                   "verdict": verdict, "changed": changed}
+    if isinstance(dialogue, dict):
+        out_summary["workflow"] = dialogue.get("workflow") or "roundtable"
+        out_summary["phase"] = dialogue.get("phase")
+        out_summary["status"] = dialogue.get("status")
+    return out_summary
 
 
 def stop_rounds(folder):
     """Stop every round that is running in the room. Returns how many were stopped, and any trouble."""
+    dialogue = read_json(folder / "dialogue.json")
+    about = read_json(folder / "room.json") or {}
+    is_peer = isinstance(dialogue, dict) or about.get("mode") == "peer"
+    flag_written = False
+    if is_peer:
+        try:
+            (folder / "stop.flag").write_text("stopped\n", encoding="utf-8")
+            flag_written = isinstance(dialogue, dict) and (dialogue.get("status") == "running" or bool(dialogue.get("active_turn")))
+        except OSError:
+            pass
     stopped, trouble = 0, []
     for run in room_runs(folder) + [job / "run" for job in challenge_jobs(folder)]:
         if not round_running(run):
@@ -536,6 +949,8 @@ def stop_rounds(folder):
             stopped += 1
         except (OSError, ValueError, subprocess.SubprocessError) as problem:
             trouble.append(str(problem)[:200])
+    if stopped == 0 and flag_written:
+        stopped = 1
     return stopped, "; ".join(trouble)
 
 
@@ -569,6 +984,11 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/":
             return self.send(200, PAGE.replace("__TOKEN__", TOKEN)
                              .encode("utf-8"), "text/html; charset=utf-8")
+        if url.path == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
         if url.path in ("/sky.png", "/dither.png"):
             return self.send(200, (UI / url.path[1:]).read_bytes(), "image/png")
         if url.path in ("/mono.woff2", "/hanken400.woff2", "/hanken600.woff2", "/hanken800.woff2"):
@@ -610,7 +1030,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/challenge/preview", "/api/challenge"):
             state = room_state(folder)
             target = body.get("target")
-            if not isinstance(target, dict) or not any(item.get("challenge") == target for item in state["items"]):
+            matched_item = next((item for item in state["items"] if item.get("challenge") == target), None)
+            if not isinstance(target, dict) or matched_item is None:
                 return self.send(409, {"error": "Message changed. Reopen the challenge."})
             if self.path == "/api/challenge/preview":
                 # Older tabs advertised an excerpt-only call. Require the context-aware preview.
@@ -620,7 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
                 route = reviewer_for(state, target)
                 if not route:
                     return self.send(409, {"error": "No reviewer available. Check your CLI logins and run Council setup."})
-                token = offer_challenge(folder, target, route, context)
+                token = offer_challenge(folder, target, route, context, channel_meta=matched_item)
                 return self.send(200, {**route, "context": context, "offer": token})
             concern = str(body.get("text") or "").strip()
             if len(concern) > 1000:
