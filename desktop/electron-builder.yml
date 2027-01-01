@@ -1,0 +1,44 @@
+appId: ai.council.desktop
+productName: Council
+copyright: Copyright © Council Contributors
+
+directories:
+  output: dist
+  buildResources: assets
+
+files:
+  - main.js
+  - preload.js
+  - package.json
+  - assets/**/*
+  - "!dist/**/*"
+  - "!generate_icons.py"
+  - "!node_modules/.cache/**/*"
+
+extraResources:
+  - from: ../skills/council/scripts
+    to: council-scripts
+    filter:
+      - "**/*"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+      - "!**/*.pyo"
+
+asar: true
+asarUnpack:
+  - "assets/**/*"
+npmRebuild: false
+
+win:
+  icon: assets/icon.ico
+  signAndEditExecutable: true
+  target:
+    - target: dir
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+portable:
+  artifactName: Council-${version}-portable.${ext}

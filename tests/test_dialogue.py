@@ -47,7 +47,7 @@ if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['models']):
     sys.exit(0)
 
 is_codex = argv[:1] == ['exec']
-is_gemini = '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
+is_gemini = '--disable-slash-commands' in argv or ('-p' in argv and argv.index('-p') + 1 < len(argv) and 'Read the brief at' in argv[argv.index('-p') + 1])
 log_dir = Path(os.environ['FAKE_LOG_DIR'])
 workspace = Path(os.environ['FAKE_WORKSPACE'])
 
@@ -1458,6 +1458,274 @@ class StagedWatchChallengeTests(DialogueCase):
             raw_ui = (ROOT / "skills/council/scripts/watch" / fname).read_text(encoding="utf-8")
             self.assertNotIn("http://", raw_ui, fname)
             self.assertNotIn("https://", raw_ui, fname)
+
+
+class DialogueRegressionTests(DialogueCase):
+    def test_resume_phase_done_refused_cleanly(self):
+        room_dir = self.home / "rooms" / "done-room"
+        room_dir.mkdir(parents=True)
+        orig_state = {
+            "version": 2, "workflow": "staged", "phase": "done", "status": "consensus",
+            "room": "done-room", "workspace": ask.fwd(self.workspace), "seats": ["gemini", "codex"],
+            "events": [], "handoffs": [], "turn_count": 4, "max_turns": 10,
+        }
+        (room_dir / "dialogue.json").write_text(json.dumps(orig_state), encoding="utf-8")
+        code, stdout, _ = self.run_cli(["--resume", "done-room", "--message", "One more tweak", "--json"])
+        res = json.loads(stdout.strip())
+        self.assertEqual(code, 2)
+        self.assertFalse(res["ok"])
+        self.assertIn("already finished", res["error"])
+        after = json.loads((room_dir / "dialogue.json").read_text(encoding="utf-8"))
+        self.assertEqual((after["phase"], after["status"], after["events"]), ("done", "consensus", []))
+
+    def test_phase1_reply_updated_handoff_not_overwritten_by_stale_plan(self):
+        plan_with_stale_handoff = (
+            "````council-file:COUNCIL_PLAN.md\n"
+            "# Plan\n\n"
+            "```council-handoff\n"
+            + json.dumps([{"from": "gemini", "to": "codex", "title": "STALE_PLAN_STEP", "goal": "Old goal"}])
+            + "\n```\n"
+            "````"
+        )
+        updated_reply_handoff = (
+            "```council-handoff\n"
+            + json.dumps([{"from": "codex", "to": "claude", "title": "UPDATED_REPLY_STEP", "goal": "New goal"}])
+            + "\n```"
+        )
+
+        def responder(*, peer_turn, **_):
+            if peer_turn == 1:
+                return f"Drafted plan.\n\n{plan_with_stale_handoff}\n\nSTATUS: CONTINUE"
+            if peer_turn == 2:
+                return f"Revising handoff order in reply.\n\n{updated_reply_handoff}\n\nSTATUS: DONE"
+            return "LGTM\n\nSTATUS: DONE"
+
+        _, fake_ask = self.make_fake_ask(responder)
+        with patch.object(dialogue, "invoke_ask", side_effect=fake_ask):
+            code, stdout, _ = self.run_cli([
+                "--workspace", str(self.workspace),
+                "--room", "handoff-stick",
+                "--task", "Keep reply handoff",
+                "--json",
+            ])
+        summary = json.loads(stdout.strip())
+        self.assertEqual((code, summary["status"]), (0, "awaiting_approval"))
+        state = json.loads((self.home / "rooms" / "handoff-stick" / "dialogue.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["handoffs"][0]["title"], "UPDATED_REPLY_STEP")
+        self.assertEqual((state["handoffs"][0]["from"], state["handoffs"][0]["to"]), ("codex", "claude"))
+
+    def test_can_continue_false_resets_last_seen_seq_for_fresh_catchup(self):
+        seen_briefs = {}
+
+        def responder(*, seat, peer_turn, brief, **_):
+            seen_briefs[peer_turn] = brief
+            if peer_turn == 1:
+                return {"ok": True, "answer": "TURN1_CONTEXT_MARKER\n\nSTATUS: CONTINUE", "can_continue": False}
+            if peer_turn == 2:
+                return "TURN2_CONTEXT_MARKER\n\nSTATUS: CONTINUE"
+            if peer_turn == 3:
+                return "TURN3_CONTEXT_MARKER\n\nSTATUS: CONTINUE"
+            return "Caught up.\n\nSTATUS: DONE"
+
+        _, fake_ask = self.make_fake_ask(responder)
+        with patch.object(dialogue, "invoke_ask", side_effect=fake_ask):
+            code, stdout, _ = self.run_cli([
+                "--workflow", "roundtable",
+                "--workspace", str(self.workspace),
+                "--room", "fresh-catchup",
+                "--task", "Recover lost session",
+                "--max-turns", "6",
+                "--json",
+            ])
+        summary = json.loads(stdout.strip())
+        self.assertEqual(code, 0, summary)
+        # Gemini Turn 4 ran as a fresh session after Turn 1 returned can_continue=False,
+        # so it MUST receive Turn 1, Turn 2, and Turn 3 markers!
+        self.assertIn("TURN1_CONTEXT_MARKER", seen_briefs[4])
+        self.assertIn("TURN2_CONTEXT_MARKER", seen_briefs[4])
+        self.assertIn("TURN3_CONTEXT_MARKER", seen_briefs[4])
+
+    def test_phase3_cumulative_diff_excludes_plan_file_and_created_in_discuss(self):
+        # Non-git workspace
+        (self.workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        initial_snap = dialogue.snapshot_workspace(self.workspace)
+        room_dir = self.home / "rooms" / "excl-nongit"
+        room_dir.mkdir(parents=True)
+        dialogue.save_baseline_snapshot(room_dir, initial_snap)
+        (self.workspace / "COUNCIL_PLAN.md").write_text("PLAN\n" * 3000, encoding="utf-8")
+        (self.workspace / "NOTES.md").write_text("NOTE\n" * 2000, encoding="utf-8")
+        (self.workspace / "app.py").write_text("VALUE = 999\n", encoding="utf-8")
+        st_nongit = {"plan_file": "COUNCIL_PLAN.md", "created_in_discuss": ["COUNCIL_PLAN.md", "NOTES.md"]}
+        diff_ng = dialogue.compute_cumulative_diff(self.workspace, st_nongit, room_dir)
+        self.assertIn("+VALUE = 999", diff_ng)
+        self.assertNotIn("+++ b/COUNCIL_PLAN.md", diff_ng)
+        self.assertNotIn("+++ b/NOTES.md", diff_ng)
+
+        # Git workspace
+        repo = self.root / "excl-git"
+        init_git_repo(repo)
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "add app"], check=True, capture_output=True)
+        base_head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        (repo / "COUNCIL_PLAN.md").write_text("PLAN\n" * 3000, encoding="utf-8")
+        (repo / "NOTES.md").write_text("NOTE\n" * 2000, encoding="utf-8")
+        (repo / "app.py").write_text("VALUE = 777\n", encoding="utf-8")
+        st_git = {"baseline_git_head": base_head, "plan_file": "COUNCIL_PLAN.md", "created_in_discuss": ["COUNCIL_PLAN.md", "NOTES.md"]}
+        diff_g = dialogue.compute_cumulative_diff(repo, st_git, room_dir)
+        self.assertIn("+VALUE = 777", diff_g)
+        self.assertNotIn("+++ b/COUNCIL_PLAN.md", diff_g)
+        self.assertNotIn("+++ b/NOTES.md", diff_g)
+        self.assertNotIn("diff truncated", diff_g)
+
+    def test_approve_routes_stale_awaiting_approval_inbox_notes_to_discuss(self):
+        room_dir = self.home / "rooms" / "stale-inbox"
+        step1_briefs = []
+
+        def responder(*, peer_turn, brief, **_):
+            header = brief.splitlines()[0]
+            if "Phase 1: Group Discussion" in header:
+                if peer_turn == 1:
+                    return f"Plan.\n\n{PLAN_V1_WITH_CODE}\n\n{HANDOFF_ONE_STEP}\n\nSTATUS: DONE"
+                return "Agree.\n\nSTATUS: DONE"
+            if "Phase 2: 1v1 Handoff" in header:
+                step1_briefs.append(brief)
+                return "Implemented.\n\nSTATUS: DONE"
+            return "Reviewed.\n\nSTATUS: DONE"
+
+        _, fake_ask = self.make_fake_ask(responder)
+        with patch.object(dialogue, "invoke_ask", side_effect=fake_ask):
+            c1, out1, _ = self.run_cli([
+                "--workspace", str(self.workspace), "--room", "stale-inbox", "--task", "Check note routing", "--json",
+            ])
+            self.assertEqual(json.loads(out1)["status"], "awaiting_approval")
+            (room_dir / "inbox").mkdir(exist_ok=True)
+            (room_dir / "inbox" / "001-phase1.md").write_text("STALE_PHASE1_NOTE_XYZ", encoding="utf-8")
+            c2, out2, _ = self.run_cli(["--resume", "stale-inbox", "--approve", "--json"])
+        self.assertEqual((c2, json.loads(out2)["status"]), (0, "consensus"))
+        # Stale Phase 1 note MUST NOT leak into Phase 2 Step 1 DM briefs
+        for b in step1_briefs:
+            self.assertNotIn("STALE_PHASE1_NOTE_XYZ", b)
+        state = json.loads((room_dir / "dialogue.json").read_text(encoding="utf-8"))
+        archived = [e for e in state["events"] if e["type"] == "human_note" and "STALE_PHASE1_NOTE_XYZ" in e.get("text", "")]
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(archived[0]["channel"], "group:discuss")
+        sys_notices = [e for e in state["events"] if e["type"] == "system" and "Archived 1 pending Phase 1" in e.get("text", "")]
+        self.assertEqual(len(sys_notices), 1)
+
+    def test_canonical_workspace_lock_blocks_second_room_on_same_workspace(self):
+        room_a = self.home / "rooms" / "room-a"
+        room_b = self.home / "rooms" / "room-b"
+        locks_a = dialogue.acquire_workspace_locks(room_a, self.workspace)
+        try:
+            with self.assertRaisesRegex(dialogue.DialogueError, "already using workspace"):
+                dialogue.acquire_workspace_locks(room_b, self.workspace)
+            # Failed lock acquisition on room_b must not leave room_b/workspace.lock behind.
+            self.assertFalse((room_b / "workspace.lock").exists())
+        finally:
+            dialogue.release_workspace_lock(locks_a)
+        locks_b = dialogue.acquire_workspace_locks(room_b, self.workspace)
+        dialogue.release_workspace_lock(locks_b)
+        self.assertFalse(dialogue.canonical_workspace_lock_path(self.workspace).exists())
+
+    def test_turn_event_persists_usage_metadata(self):
+        usage = {"input_tokens": 120, "output_tokens": 45, "credits": 0.42}
+
+        def responder(**_):
+            return {"ok": True, "answer": "Done.\n\nSTATUS: DONE", "usage": usage}
+
+        # Extend fake_ask wrapper to pass usage through
+        _, base_fake = self.make_fake_ask(responder)
+
+        def fake_with_usage(argv, env=None):
+            res = base_fake(argv, env=env)
+            res["usage"] = usage
+            return res
+
+        with patch.object(dialogue, "invoke_ask", side_effect=fake_with_usage):
+            code, stdout, _ = self.run_cli([
+                "--workflow", "roundtable", "--workspace", str(self.workspace),
+                "--room", "usage-room", "--task", "Track usage", "--json",
+            ])
+        self.assertEqual(code, 0, stdout)
+        state = json.loads((self.home / "rooms" / "usage-room" / "dialogue.json").read_text(encoding="utf-8"))
+        turn_ev = [e for e in state["events"] if e["type"] == "turn"][0]
+        self.assertEqual(turn_ev["usage"], usage)
+
+    def test_build_step_summary_walks_back_past_short_confirmation(self):
+        state = {
+            "events": [
+                {"type": "turn", "channel": "dm:step-1:gemini-codex", "seat": "gemini", "peer_turn": 1, "ok": True,
+                 "text": "Implemented retry backoff in client.py and added 4 passing tests.\n\nSTATUS: CONTINUE"},
+                {"type": "turn", "channel": "dm:step-1:gemini-codex", "seat": "codex", "peer_turn": 2, "ok": True,
+                 "text": "Reviewed client.py edge cases and verified timeout cap.\n\nSTATUS: CONTINUE"},
+                {"type": "turn", "channel": "dm:step-1:gemini-codex", "seat": "gemini", "peer_turn": 3, "ok": True,
+                 "text": "LGTM\n\nSTATUS: DONE"},
+                {"type": "turn", "channel": "dm:step-1:gemini-codex", "seat": "codex", "peer_turn": 4, "ok": True,
+                 "text": "Agreed.\n\nSTATUS: DONE"},
+            ]
+        }
+        step = {"channel": "dm:step-1:gemini-codex", "pair": ["gemini", "codex"]}
+        summary = dialogue.build_step_summary(state, step)
+        self.assertIn("Implemented retry backoff", summary)
+        self.assertIn("Reviewed client.py edge cases", summary)
+        self.assertNotIn("LGTM", summary)
+
+    def test_invoke_ask_timeout_run_git_timeout_and_codex_project_config_preflight(self):
+        # 1. Outer timeout in invoke_ask kills hanging child
+        slow_script = self.root / "slow_ask.py"
+        slow_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+        with patch.object(dialogue, "ASK_SCRIPT", slow_script), \
+             patch.object(dialogue, "_extract_outer_timeout", return_value=1):
+            res = dialogue.invoke_ask(["--timeout", "1"])
+        self.assertFalse(res["ok"])
+        self.assertIn("timed out", res["error"])
+        # 2. run_git enforces timeout
+        with patch.object(dialogue.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 1)):
+            with self.assertRaisesRegex(dialogue.DialogueError, "timed out"):
+                dialogue.run_git(self.workspace, "status", timeout=1)
+        # 3. codex_project_config preflight fails fast before Turn 1
+        cfg = self.workspace / ".codex" / "config.toml"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text('model = "x"\n', encoding="utf-8")
+        calls, noop = self.make_fake_ask(lambda **_: "STATUS: DONE")
+        with patch.object(dialogue, "invoke_ask", side_effect=noop):
+            code, stdout, _ = self.run_cli([
+                "--workspace", str(self.workspace), "--room", "codex-cfg", "--task", "Should fail preflight", "--json",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn(".codex/config.toml", json.loads(stdout)["error"])
+        self.assertEqual(calls, [])
+
+    def test_parse_controls_trailing_remarks_and_code_block_guard(self):
+        seats = ["gemini", "codex", "claude"]
+        trailing = (
+            "All work complete.\n\n"
+            "STATUS: DONE\n"
+            "Note: read-only mode.\n"
+            "No files were modified.\n"
+            "Let me know if you need anything else.\n"
+        )
+        self.assertEqual(dialogue.parse_controls(trailing, seats), ("DONE", None))
+        code_example = (
+            "Use this format:\n"
+            "```\n"
+            "STATUS: DONE\n"
+            "```\n"
+            "Still reviewing edge cases.\n"
+        )
+        self.assertEqual(dialogue.parse_controls(code_example, seats), ("CONTINUE", None))
+        heading_guard = (
+            "STATUS: DONE\n"
+            "# Next Section\n"
+            "Line 1\nLine 2\nLine 3\n"
+        )
+        self.assertEqual(dialogue.parse_controls(heading_guard, seats), ("CONTINUE", None))
+        bullet_explain = (
+            "Options:\n"
+            "- STATUS: DONE — when finished\n"
+        )
+        self.assertEqual(dialogue.parse_controls(bullet_explain, seats), ("CONTINUE", None))
 
 
 if __name__ == "__main__":

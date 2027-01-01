@@ -4,7 +4,7 @@
     python ask.py <seat> --brief brief.md [options]      first round (starts a conversation)
     python ask.py --run-dir <folder> --brief next.md     next round (same conversation)
 
-Seats: codex (OpenAI Codex CLI), gemini (Antigravity CLI, `agy`), claude (Claude Code CLI).
+Seats: codex (OpenAI Codex CLI), gemini (Antigravity CLI, `agy`), claude (Claude Code CLI), codebuddy (CodeBuddy Code CLI).
 With --host and no seat, the default guest saved by `runner.py setup` is used.
 
 This is the free-form runner: a question, a back and forth, a hand-off into a folder of the
@@ -47,15 +47,18 @@ ALIASES = {
     "codex": "codex", "gpt": "codex", "chatgpt": "codex", "openai": "codex", "sol": "codex",
     "gemini": "gemini", "agy": "gemini", "antigravity": "gemini", "google": "gemini", "neon": "gemini",
     "claude": "claude", "anthropic": "claude", "fable": "claude", "opus": "claude", "sonnet": "claude",
+    "codebuddy": "codebuddy", "cb": "codebuddy", "tencent": "codebuddy",
 }
-EXE = {"codex": "codex", "gemini": "agy", "claude": "claude"}
+EXE = {"codex": "codex", "gemini": "agy", "claude": "claude", "codebuddy": "codebuddy"}
 # What --allow accepts, per seat. Anything else is refused rather than passed through.
 ALLOW = {
     "codex": set(),
     "gemini": {"images", "web", "shell", "project-writes"},
     "claude": {"shell"},
+    "codebuddy": {"shell"},
 }
 WINDOWS = os.name == "nt"
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
 
 # The plan-bound runner in the same folder owns CLI discovery (including Windows npm shims), the
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
@@ -126,7 +129,7 @@ def kill_tree(proc):
     try:
         if WINDOWS:
             rc = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=20,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_NO_WINDOW).returncode
             killed = rc == 0        # a failed tree kill says nothing about the children, so it is unconfirmed
             if not killed:
                 proc.kill()
@@ -148,7 +151,7 @@ def kill_tree(proc):
 def run(cmd, cwd, stdin_path, events_path, stderr_path, timeout, *, child_env=None):
     """Run cmd with stdout/stderr going to files. Returns (exit_code, problem, seconds)."""
     t0 = time.time()
-    kw = {} if WINDOWS else {"start_new_session": True}
+    kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS else {"start_new_session": True}
     kw["env"] = {**(child_env or os.environ), "COUNCIL_GUEST": "1", "JURY_GUEST": "1"}
     # The brief is given as a file handle, not written through a pipe, so a child that never
     # reads its input cannot block us before the timeout starts counting.
@@ -583,14 +586,14 @@ def claude_round(a, meta, n, files):
         # The write folder is then where it works, not a hard wall: the user's permission mode decides
         # what else is allowed.
         settings.write_text(json.dumps({"permissions": {"allow": allow}}, indent=1), encoding="utf-8")
-        cmd = prefix + ["-p", "--output-format", "json", "--settings", str(settings)]
+        cmd = prefix + ["-p", "--output-format", "stream-json", "--verbose", "--settings", str(settings)]
     else:
         settings.write_text(json.dumps({"permissions": {"allow": allow}, "disableAllHooks": True}, indent=1), encoding="utf-8")
         # --tools limits which built-in tools exist at all. --strict-mcp-config with no config loads no
         # connectors. --setting-sources "" drops the user's, the project's and the local settings, so
         # their allow rules and hooks do not apply; our settings file is then the only one. Checked
         # live on 2.1.332: no hook events, and a write outside the folder is denied.
-        cmd = prefix + ["-p", "--output-format", "json", "--tools", tools, "--strict-mcp-config",
+        cmd = prefix + ["-p", "--output-format", "stream-json", "--verbose", "--tools", tools, "--strict-mcp-config",
                         "--setting-sources", "", "--settings", str(settings), "--permission-mode", "dontAsk"]
     if model:
         cmd += ["--model", model]
@@ -602,18 +605,35 @@ def claude_round(a, meta, n, files):
     env = plan_runner.provider_env("claude", prefix, CONFIG, windows_claude_login=a.windows_claude_login)
     code, problem, secs = run(cmd, cwd, files["brief"], files["events"], files["stderr"], a.timeout,
                               child_env=env)
-    out = {"code": code, "problem": problem, "seconds": secs, "session_id": None,
+    out = {"code": code, "problem": problem, "seconds": secs, "session_id": None, "tools_used": {},
            "model": model, "effort": effort, "requested_model": model, "model_source": "requested"}
-    res = None
-    try:
-        raw = files["events"].read_text(encoding="utf-8", errors="replace").strip()
-        if raw.startswith("{"):
-            res = json.loads(raw)
-            res = res if res.get("type") == "result" else None
-        elif raw.startswith("["):
-            res = [x for x in json.loads(raw) if isinstance(x, dict) and x.get("type") == "result"][-1]
-    except Exception:
-        res = None
+    res, seen_model, tools_used = None, None, {}
+    for d in json_lines(files["events"]):
+        dtype = d.get("type")
+        if dtype == "system" and d.get("subtype") == "init" and d.get("model"):
+            seen_model = d["model"]
+        elif dtype == "assistant":
+            for block in ((d.get("message") or {}).get("content") or []):
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name"):
+                    name = block["name"]
+                    tools_used[name] = tools_used.get(name, 0) + 1
+        elif dtype == "result":
+            res = d
+    if res is None:
+        # Fallback for legacy single-object or JSON-array Claude output.
+        try:
+            raw = files["events"].read_text(encoding="utf-8", errors="replace").strip()
+            if raw.startswith("{"):
+                parsed = json.loads(raw)
+                res = parsed if isinstance(parsed, dict) and parsed.get("type") == "result" else None
+            elif raw.startswith("["):
+                matches = [x for x in json.loads(raw) if isinstance(x, dict) and x.get("type") == "result"]
+                res = matches[-1] if matches else None
+        except Exception:
+            res = None
+    out["tools_used"] = tools_used
+    if seen_model:
+        out["model"], out["model_source"] = seen_model, "reported by claude"
     if isinstance(res, dict):
         out["session_id"] = res.get("session_id")
         out["usage"] = {"cost_usd": res.get("total_cost_usd"), "turns": res.get("num_turns"), **(res.get("usage") or {})}
@@ -629,7 +649,151 @@ def claude_round(a, meta, n, files):
     return out
 
 
-ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round}
+# ---------------------------------------------------------------- codebuddy
+
+CODEBUDDY_DISALLOWED_BASE = (
+    "NotebookEdit", "EnterWorktree", "LeaveWorktree", "ComputerUse", "REPL",
+    "CronCreate", "CronDelete", "Agent", "TeamCreate", "CreateColleague",
+)
+CODEBUDDY_DISALLOWED_READONLY = (
+    "Write", "Edit", "Bash", "PowerShell", *CODEBUDDY_DISALLOWED_BASE,
+)
+CODEBUDDY_DENY_READONLY = ("Write(*)", "Edit(*)", "Bash(*)", "PowerShell(*)", "NotebookEdit(*)")
+
+
+def codebuddy_round(a, meta, n, files):
+    prefix = seat_command("codebuddy")
+    read_dirs = list(dict.fromkeys([meta["cwd"]] + meta.get("read_dirs", []) + meta.get("write_dirs", []) + [fwd(meta["run_dir"])]))
+    own = own_setup(a)
+    settings = Path(meta["run_dir"]) / f"r{n}-settings.json"
+    model = a.model or meta.get("model")
+    effort = a.effort or meta.get("effort")
+    cwd = fwd(a.write) if a.write else meta["cwd"]
+    if own:
+        allow = [f"Read({claude_rule_path(d)}/**)" for d in read_dirs]
+        w = claude_rule_path(a.write)
+        allow += [f"Read({w}/**)", f"Edit({w}/**)", f"Write({w}/**)"]
+        if "shell" in a.allow:
+            allow += ["Bash", "PowerShell"]
+        settings.write_text(json.dumps({"permissions": {"allow": allow}}, indent=1), encoding="utf-8")
+        cmd = prefix + ["-p", "--output-format", "stream-json", "--verbose", "--settings", str(settings)]
+        note = "the user's own CodeBuddy setup: settings, connectors, MCP servers and hooks are on"
+    elif a.write:
+        w = claude_rule_path(a.write)
+        allow = [f"Read({claude_rule_path(d)}/**)" for d in read_dirs] + [
+            f"Read({w}/**)", f"Edit({w}/**)", f"Write({w}/**)", "WebSearch", "WebFetch",
+        ]
+        tools = "Read,Glob,Grep,WebSearch,WebFetch,Edit,Write"
+        disallowed = list(CODEBUDDY_DISALLOWED_BASE)
+        deny = ["NotebookEdit(*)"]
+        if "shell" in a.allow:
+            tools += ",Bash,PowerShell"
+            allow += ["Bash", "PowerShell"]
+            note = "shell is on and is not held to the write folder; connectors, MCP servers and hooks are off"
+        else:
+            disallowed = ["Bash", "PowerShell", *disallowed]
+            deny = ["Bash(*)", "PowerShell(*)", *deny]
+            note = "write tools scoped to write folder; shell, connectors, MCP servers and hooks are off"
+        settings.write_text(json.dumps({"permissions": {"allow": allow, "deny": deny}, "disableAllHooks": True}, indent=1), encoding="utf-8")
+        cmd = prefix + [
+            "-p", "--output-format", "stream-json", "--verbose",
+            "--tools", tools,
+            "--disallowedTools", ",".join(disallowed),
+            "--strict-mcp-config",
+            "--setting-sources", "",
+            "--settings", str(settings),
+            "--permission-mode", "dontAsk",
+        ]
+    else:
+        # Verified trap on CodeBuddy v2.189.0: init.tools still lists all tools even when --tools is passed.
+        # Enforce layered defense-in-depth with --disallowedTools, --strict-mcp-config, --setting-sources "",
+        # --permission-mode dontAsk, and an explicit per-round deny settings file with disableAllHooks.
+        settings.write_text(
+            json.dumps({"permissions": {"deny": list(CODEBUDDY_DENY_READONLY)}, "disableAllHooks": True}, indent=1),
+            encoding="utf-8",
+        )
+        cmd = prefix + [
+            "-p", "--output-format", "stream-json", "--verbose",
+            "--tools", "Read,Glob,Grep,WebSearch,WebFetch",
+            "--disallowedTools", ",".join(CODEBUDDY_DISALLOWED_READONLY),
+            "--strict-mcp-config",
+            "--setting-sources", "",
+            "--settings", str(settings),
+            "--permission-mode", "dontAsk",
+        ]
+        note = "read-only defense-in-depth active (disallowedTools + settings deny + no MCP/hooks)"
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
+    if meta.get("session_id"):
+        cmd += ["--resume", meta["session_id"]]
+    code, problem, secs = run(cmd, cwd, files["brief"], files["events"], files["stderr"], a.timeout)
+    out = {"code": code, "problem": problem, "seconds": secs, "session_id": None, "tools_used": {},
+           "note": note, "model": model, "effort": effort, "requested_model": model, "model_source": "requested"}
+    res, seen_model, tools_used = None, None, {}
+    context_used, credits, cost_usage = None, None, None
+    for d in json_lines(files["events"]):
+        dtype = d.get("type")
+        subtype = d.get("subtype")
+        if dtype == "system" and subtype == "init" and d.get("model"):
+            seen_model = d["model"]
+        elif dtype == "assistant":
+            for block in ((d.get("message") or {}).get("content") or []):
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name"):
+                    name = block["name"]
+                    tools_used[name] = tools_used.get(name, 0) + 1
+        elif dtype == "system" and subtype == "usage_update":
+            meta_obj = d.get("_meta") or {}
+            if isinstance(meta_obj, dict):
+                if meta_obj.get("codebuddy.ai/contextUsed") is not None:
+                    context_used = meta_obj.get("codebuddy.ai/contextUsed")
+                session_cost = meta_obj.get("codebuddy.ai/sessionCost")
+                total = session_cost.get("total") if isinstance(session_cost, dict) else None
+                if isinstance(total, dict):
+                    if total.get("credits") is not None:
+                        credits = total.get("credits")
+                    if isinstance(total.get("usage"), dict):
+                        cost_usage = total.get("usage")
+        elif dtype == "result":
+            res = d
+    out["tools_used"] = tools_used
+    if seen_model:
+        out["model"], out["model_source"] = seen_model, "reported by codebuddy"
+    if isinstance(res, dict):
+        # Trust session_id only from the terminal result event (never from init alone).
+        out["session_id"] = res.get("session_id")
+        usage = dict(res.get("usage") or {})
+        if cost_usage:
+            for k, v in cost_usage.items():
+                usage.setdefault(k, v)
+        if context_used is not None:
+            usage["context_used"] = context_used
+        if credits is not None:
+            usage["credits"] = credits
+        if res.get("duration_ms") is not None:
+            usage["duration_ms"] = res.get("duration_ms")
+        model_usage = res.get("modelUsage") if isinstance(res.get("modelUsage"), dict) else {}
+        models = list(model_usage.keys())
+        if models:
+            out["model"], out["model_source"] = ", ".join(models), "reported by codebuddy"
+            first_mu = model_usage.get(models[0])
+            if isinstance(first_mu, dict):
+                if first_mu.get("contextWindow") is not None:
+                    usage["context_window"] = first_mu.get("contextWindow")
+                if first_mu.get("maxOutputTokens") is not None:
+                    usage["max_output_tokens"] = first_mu.get("maxOutputTokens")
+        out["usage"] = usage or None
+        if isinstance(res.get("result"), str) and res["result"].strip():
+            files["answer"].write_text(res["result"], encoding="utf-8")
+        if res.get("is_error") or res.get("subtype") != "success":
+            out["problem"] = out["problem"] or f"codebuddy ended with an error: {str(res.get('result'))[:300]}"
+    elif not problem:
+        out["problem"] = "codebuddy produced no result"
+    return out
+
+
+ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round, "codebuddy": codebuddy_round}
 
 
 # ---------------------------------------------------------------- main
@@ -693,7 +857,7 @@ def work(a):
             raise Fail(f"--read is not a folder: {d}")
     defaults = CONFIG.get("models") if isinstance(CONFIG.get("models"), dict) else {}
     if a.seat and a.seat.lower() not in ALIASES:
-        raise Fail(f"unknown seat '{a.seat}'; name one of: codex, gemini, claude")
+        raise Fail(f"unknown seat '{a.seat}'; name one of: codex, gemini, claude, codebuddy")
     if a.own and a.locked:
         raise Fail("--own and --locked are opposites; pass one")
     # A named or verified guest wins. A direct first Ask can discover a guest
@@ -716,7 +880,7 @@ def work(a):
     else:
         seat_new = seat_asked
         if not seat_new:
-            raise Fail("name a seat (codex, gemini or claude), or pass --host to use the saved default guest; "
+            raise Fail("name a seat (codex, gemini, claude or codebuddy), or pass --host to use the saved default guest; "
                        "`runner.py seats` shows what is installed and saved")
         now = datetime.now()
         run_dir = (council_home() / "runs" / now.strftime("%Y%m%d") /
@@ -746,7 +910,7 @@ def work(a):
         else:
             seat = seat_new or seat_asked
             if not seat:
-                raise Fail("name a seat (codex, gemini or claude), or pass --host to use the saved default guest; "
+                raise Fail("name a seat (codex, gemini, claude or codebuddy), or pass --host to use the saved default guest; "
                            "`runner.py seats` shows what is installed and saved")
             if any(x.name not in ("round.lock", "host.pid") for x in run_dir.iterdir()):
                 raise Fail(f"{run_dir} is not empty and holds no run record; give a new or empty folder for a new run")
@@ -926,7 +1090,7 @@ def work(a):
             "user_notes": None if (a.standalone or a.no_take_notes) else (take_notes(meta["room"]) or None)}
 
 
-NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Antigravity (Gemini)"}
+NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Antigravity (Gemini)", "codebuddy": "CodeBuddy"}
 
 
 def check(a, parse):
@@ -993,8 +1157,8 @@ def check(a, parse):
 
 def main(argv=None):
     global CONFIG
-    ap = argparse.ArgumentParser(description="Send one brief to one outside agent (codex, gemini, claude).")
-    ap.add_argument("seat", nargs="?", help="codex | gemini | claude (or an alias). Leave out when continuing a run folder.")
+    ap = argparse.ArgumentParser(description="Send one brief to one outside agent (codex, gemini, claude, codebuddy).")
+    ap.add_argument("seat", nargs="?", help="codex | gemini | claude | codebuddy (or an alias). Leave out when continuing a run folder.")
     ap.add_argument("--brief", help="file holding the whole message for this round")
     ap.add_argument("--room", help="name of the task this conversation belongs to. Conversations with the same room "
                                    "show as one chat in the live viewer (watch.py). Default: a room of its own.")
@@ -1019,7 +1183,7 @@ def main(argv=None):
                                     "every project. Without it the round is read-only.")
     ap.add_argument("--allow", action="append", default=[],
                     help="extra abilities, each needing the user's OK. "
-                         "gemini: images, web, shell, project-writes. claude: shell. (repeatable)")
+                         "gemini: images, web, shell, project-writes. claude/codebuddy: shell. (repeatable)")
     ap.add_argument("--host", choices=("claude", "codex", "gemini"),
                     help="the host. If no guest is named, use its saved choice or discover one.")
     ap.add_argument("--own", action="store_true",

@@ -1020,6 +1020,22 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(runner.RunError):
             runner.cli_prefix("gemini", str(shim))
 
+    @unittest.skipUnless(os.name == "nt", "npm .cmd shims exist only on Windows")
+    def test_codebuddy_windows_npm_shim_unwraps_directly_to_node(self):
+        npm_dir = self.root / "npm"
+        entry = npm_dir / "node_modules" / "@tencent-ai" / "codebuddy-code" / "bin" / "codebuddy"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("// fake codebuddy entry", encoding="utf-8")
+        shim = npm_dir / "codebuddy.cmd"
+        shim.write_text("@echo off\r\n", encoding="utf-8")
+        local_node = npm_dir / "node.exe"
+        local_node.write_text("", encoding="utf-8")
+        prefix = runner.cli_prefix("codebuddy", str(shim))
+        self.assertEqual(prefix, [str(local_node), str(entry)])
+        self.assertNotIn("cmd", Path(prefix[0]).name.lower())
+        # PROVIDERS stays the 3 formal plan-review providers.
+        self.assertEqual(runner.PROVIDERS, ("claude", "codex", "gemini"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -129,7 +129,7 @@ function renderCodeBlock(lang, body){
 function renderHandoffEmbed(raw){
  let parsed=null;
  try{parsed=JSON.parse(raw)}catch{return renderCodeBlock("council-handoff",raw)}
- const steps=Array.isArray(parsed)?parsed:Array.isArray(parsed?.steps)?parsed.steps:Array.isArray(parsed?.handoffs)?parsed.handoffs:null;
+ const steps=Array.isArray(parsed)?parsed:null;
  if(!steps||!steps.length)return renderCodeBlock("council-handoff",raw);
  const rows=steps.map((st,idx)=>{
   const from=names[seat(st.from)]||String(st.from||"?");
@@ -218,24 +218,32 @@ function renderMarkdownBlocks(chunk, depth){
  return out.join("");
 }
 
+function isCouncilFence(seg){
+ if(!seg||seg.kind!=="fence"||!seg.col0||seg.ch!=="`"||!seg.closed)return false;
+ if(seg.info==="council-handoff")return true;
+ return seg.info.startsWith("council-file:") && seg.info.slice("council-file:".length).trim().length>0;
+}
+
 function splitMarkdownSegments(raw){
  const text=String(raw ?? "").replace(/\r\n?/g,"\n");
  const lines=text.split("\n");
  const segs=[];
  let buf=[], i=0;
  while(i<lines.length){
-  const open=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+  const open=/^( {0,3})(`{3,}|~{3,})(.*)$/.exec(lines[i]);
   if(open){
    if(buf.length){segs.push({kind:"text",text:buf.join("\n")});buf=[]}
-   const ch=open[1][0], len=open[1].length, info=open[2].trim();
+   const col0=open[1].length===0, ch=open[2][0], len=open[2].length, info=open[3].trim();
+   const councilLike=col0 && ch==="`" && (info==="council-handoff" || (info.startsWith("council-file:") && info.slice("council-file:".length).trim().length>0));
    const bodyLines=[];
    i++;
-   const closeRe=new RegExp("^ {0,3}"+ch+"{"+len+",}\\s*$");
-   while(i<lines.length && !closeRe.test(lines[i])){
+   const closeRe=new RegExp((councilLike?"^":"^ {0,3}")+ch+"{"+len+",}\\s*$");
+   let closed=false;
+   while(i<lines.length){
+    if(closeRe.test(lines[i])){closed=true;i++;break}
     bodyLines.push(lines[i]);i++;
    }
-   if(i<lines.length)i++;
-   segs.push({kind:"fence",info,body:bodyLines.join("\n")});
+   segs.push({kind:"fence",ch,len,col0,closed,info,body:bodyLines.join("\n")});
   }else{
    buf.push(lines[i]);i++;
   }
@@ -248,8 +256,10 @@ function renderMarkdown(raw, depth=0){
  const segs=splitMarkdownSegments(raw);
  return segs.map(seg=>{
   if(seg.kind==="text")return renderMarkdownBlocks(seg.text,depth);
-  if(seg.info.startsWith("council-file:"))return renderFileEmbed(seg.info.slice("council-file:".length),seg.body,depth);
-  if(seg.info==="council-handoff")return renderHandoffEmbed(seg.body);
+  if(isCouncilFence(seg)){
+   if(seg.info.startsWith("council-file:"))return renderFileEmbed(seg.info.slice("council-file:".length),seg.body,depth);
+   if(seg.info==="council-handoff")return renderHandoffEmbed(seg.body);
+  }
   return renderCodeBlock(seg.info,seg.body);
  }).join("");
 }
@@ -385,9 +395,13 @@ function content(m){
   if(m.status==="failed"||m.status==="stopped") html+='<div class="error">'+(m.status==="failed"?"Round failed":"Round stopped")+(text?" · Partial answer":"")+'</div>';
   // Separate special council-file / council-handoff embeds so they always render as neat collapsible chips.
   const segs=splitMarkdownSegments(text);
-  const embeds=segs.filter(s=>s.kind==="fence" && (s.info.startsWith("council-file:")||s.info==="council-handoff"));
-  const proseRaw=segs.filter(s=>!(s.kind==="fence" && (s.info.startsWith("council-file:")||s.info==="council-handoff")))
-   .map(s=>s.kind==="text"?s.text:("```"+s.info+"\n"+s.body+"\n```")).join("\n").trim();
+  const embeds=segs.filter(isCouncilFence);
+  const proseRaw=segs.filter(s=>!isCouncilFence(s))
+   .map(s=>{
+    if(s.kind==="text")return s.text;
+    const fence=s.ch.repeat(s.len);
+    return fence+s.info+"\n"+s.body+(s.closed?"\n"+fence:"");
+   }).join("\n").trim();
   const limit=m.type==="ask"?380:680;
   if(proseRaw){
    if(proseRaw.length>limit){

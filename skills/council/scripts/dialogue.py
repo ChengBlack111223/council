@@ -28,8 +28,10 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import secrets
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -49,7 +51,7 @@ DEFAULT_TIMEOUT = 1500
 MAX_HANDOFF_STEPS = 6
 MAX_PLAN_CHARS = 16000
 MAX_STEP_SUMMARY_CHARS = 2000
-DISPLAY_NAMES = {"gemini": "Gemini", "codex": "Codex", "claude": "Claude"}
+DISPLAY_NAMES = {"gemini": "Gemini", "codex": "Codex", "claude": "Claude", "codebuddy": "CodeBuddy"}
 SKIP_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", ".next",
@@ -60,11 +62,23 @@ MAX_TOTAL_CACHE_BYTES = 20 * 1024 * 1024
 MAX_DIFF_CHARS = 8000
 MAX_TREE_ITEMS = 120
 STATUS_RE = re.compile(r"^STATUS:\s*(CONTINUE|DONE|NEED_HUMAN)\b", re.IGNORECASE)
+STATUS_STRICT_RE = re.compile(r"^STATUS:\s*(CONTINUE|DONE|NEED_HUMAN)[.!]*$", re.IGNORECASE)
 NEXT_RE = re.compile(r"^NEXT:\s*@?([A-Za-z0-9_-]+)\b", re.IGNORECASE)
+NEXT_STRICT_RE = re.compile(r"^NEXT:\s*@?([A-Za-z0-9_-]+)[.!]*$", re.IGNORECASE)
+FENCE_DELIM_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+SHORT_CONFIRM_RE = re.compile(
+    r"^(?:lgtm|ok|okay|agreed?|confirmed?|approved?|looks good(?: to me)?|sounds good|"
+    r"done|ship it|all good|yes|yep|ready|no further changes|nothing else|verified|"
+    r"confirmed ready|sgtm|ack|acknowledged)[.!,\s]*$",
+    re.IGNORECASE,
+)
 COUNCIL_FILE_OPEN_RE = re.compile(r"^(`{3,})council-file:([^\n]+?)\s*$")
 COUNCIL_HANDOFF_OPEN_RE = re.compile(r"^(`{3,})council-handoff\s*$")
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 WINDOWS = os.name == "nt"
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
+_ACTIVE_PROCS_LOCK = threading.Lock()
 
 
 class DialogueError(Exception):
@@ -121,28 +135,31 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
-def acquire_workspace_lock(room_dir: Path) -> Path:
-    room_dir.mkdir(parents=True, exist_ok=True)
-    lock = room_dir / "workspace.lock"
+def canonical_workspace_lock_path(workspace: Path) -> Path:
+    canon = os.path.normcase(os.path.realpath(str(workspace)))
+    digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:24]
+    return plan_runner.council_home() / "locks" / f"{digest}.lock"
+
+
+def _acquire_single_lock(lock: Path, payload: bytes, busy_msg: str) -> Path:
+    lock.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(2):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             try:
-                os.write(fd, str(os.getpid()).encode("utf-8"))
+                os.write(fd, payload)
             finally:
                 os.close(fd)
             return lock
         except FileExistsError:
             try:
-                raw = lock.read_text(encoding="utf-8").strip()
-                existing_pid = int(raw)
+                raw = lock.read_text(encoding="utf-8", errors="replace").strip()
+                tokens = raw.split()
+                existing_pid = int(tokens[0]) if tokens else 0
             except (OSError, ValueError):
                 existing_pid = 0
             if existing_pid and pid_alive(existing_pid):
-                raise DialogueError(
-                    f"Another dialogue process (pid {existing_pid}) is already using room "
-                    f"{room_dir.name}. Wait for it to finish or stop it before resuming."
-                )
+                raise DialogueError(busy_msg.format(pid=existing_pid, raw=raw))
             if attempt == 0:
                 lock.unlink(missing_ok=True)
                 continue
@@ -150,11 +167,39 @@ def acquire_workspace_lock(room_dir: Path) -> Path:
     raise DialogueError(f"Could not acquire workspace lock at {lock}.")
 
 
-def release_workspace_lock(lock: Path) -> None:
+def acquire_workspace_lock(room_dir: Path) -> Path:
+    return _acquire_single_lock(
+        room_dir / "workspace.lock",
+        str(os.getpid()).encode("utf-8"),
+        f"Another dialogue process (pid {{pid}}) is already using room "
+        f"{room_dir.name}. Wait for it to finish or stop it before resuming.",
+    )
+
+
+def acquire_workspace_locks(room_dir: Path, workspace: Path) -> list[Path]:
+    room_lock = acquire_workspace_lock(room_dir)
+    ws_lock_path = canonical_workspace_lock_path(workspace)
+    payload = f"{os.getpid()}\n{room_dir.name}\n{ask.fwd(workspace)}\n".encode("utf-8")
     try:
-        lock.unlink(missing_ok=True)
-    except OSError:
-        pass
+        ws_lock = _acquire_single_lock(
+            ws_lock_path,
+            payload,
+            f"Another dialogue process (pid {{pid}}) is already using workspace "
+            f"{ask.fwd(workspace)}. Wait for it to finish or stop it before starting another room.",
+        )
+    except DialogueError:
+        release_workspace_lock(room_lock)
+        raise
+    return [room_lock, ws_lock]
+
+
+def release_workspace_lock(lock: Path | list[Path] | tuple[Path, ...]) -> None:
+    paths = [lock] if isinstance(lock, Path) else list(lock)
+    for p in reversed(paths):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def parse_seats(raw: str | None) -> list[str]:
@@ -167,7 +212,7 @@ def parse_seats(raw: str | None) -> list[str]:
             continue
         seat = ask.ALIASES.get(key)
         if not seat:
-            raise DialogueError(f"Unknown seat '{token.strip()}'; choose from: gemini, codex, claude.")
+            raise DialogueError(f"Unknown seat '{token.strip()}'; choose from: gemini, codex, claude, codebuddy.")
         if seat not in seats:
             seats.append(seat)
     if len(seats) < 2 or len(seats) > 3:
@@ -204,14 +249,19 @@ def load_text_arg(text: str | None, file_path: str | None, label: str) -> str:
     return (text or "").strip()
 
 
-def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+def run_git(repo: Path, *args: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DialogueError(f"git {' '.join(args)} timed out after {timeout}s in {repo}") from exc
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise DialogueError(f"git {' '.join(args)} failed in {repo}: {detail}")
@@ -479,20 +529,75 @@ def compute_delta(before: dict[str, dict], after: dict[str, dict]) -> dict:
     }
 
 
+def _excluded_review_paths(state: dict) -> tuple[set[str], list[str]]:
+    excluded_keys: set[str] = set()
+    excluded_labels: list[str] = []
+    candidates: list[str] = []
+    if state.get("plan_file"):
+        candidates.append(str(state["plan_file"]))
+    for rel in state.get("created_in_discuss") or []:
+        if isinstance(rel, str) and rel.strip():
+            candidates.append(rel.strip())
+    for raw in candidates:
+        norm = raw.replace("\\", "/")
+        k = _path_key(norm)
+        if k not in excluded_keys:
+            excluded_keys.add(k)
+            excluded_labels.append(norm)
+    return excluded_keys, excluded_labels
+
+
+def _filter_git_diff(diff_text: str, excluded_keys: set[str]) -> str:
+    if not diff_text or not excluded_keys:
+        return diff_text
+    sections = re.split(r"(?m)(?=^diff --git )", diff_text)
+    kept: list[str] = []
+    for sec in sections:
+        if not sec.strip():
+            continue
+        first_line = sec.splitlines()[0]
+        m = re.match(r"^diff --git a/(.*?) b/(.*?)$", first_line)
+        if m:
+            a_path, b_path = m.group(1), m.group(2)
+            if _path_key(b_path) in excluded_keys and _path_key(a_path) in excluded_keys:
+                continue
+            if _path_key(b_path) in excluded_keys:
+                continue
+        kept.append(sec)
+    return "".join(kept).strip()
+
+
 def compute_cumulative_diff(workspace: Path, state: dict, room_dir: Path) -> str:
     """Compute baseline->final cumulative diff for Phase 3 cold review (git or non-git)."""
+    excluded_keys, excluded_labels = _excluded_review_paths(state)
+    excluded_note = (
+        f"\n_(Excluded Phase 1 planning artifact(s): {', '.join(f'`{p}`' for p in excluded_labels)})_"
+        if excluded_labels
+        else ""
+    )
     baseline_head = state.get("baseline_git_head")
     if baseline_head and is_git_repo(workspace):
-        stat_proc = run_git(workspace, "diff", "--name-status", baseline_head, check=False)
-        diff_proc = run_git(workspace, "diff", baseline_head, check=False)
-        untracked_proc = run_git(workspace, "ls-files", "--others", "--exclude-standard", check=False)
+        stat_proc = run_git(workspace, "-c", "core.quotepath=false", "diff", "--name-status", baseline_head, check=False)
+        diff_proc = run_git(workspace, "-c", "core.quotepath=false", "diff", baseline_head, check=False)
+        untracked_proc = run_git(workspace, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", check=False)
         if stat_proc.returncode == 0 and diff_proc.returncode == 0:
             lines: list[str] = [f"Git baseline commit: `{baseline_head[:12]}`"]
             name_status = [ln.strip() for ln in (stat_proc.stdout or "").splitlines() if ln.strip()]
             untracked = [ln.strip() for ln in (untracked_proc.stdout or "").splitlines() if ln.strip()]
+            filtered_status: list[str] = []
             for ln in name_status:
+                parts = ln.split("\t")
+                target_path = (parts[-1] if parts else ln).replace("\\", "/")
+                if _path_key(target_path) in excluded_keys:
+                    continue
+                filtered_status.append(ln)
+            filtered_untracked = [
+                rel for rel in sorted(untracked)
+                if _path_key(rel.replace("\\", "/")) not in excluded_keys
+            ]
+            for ln in filtered_status:
                 lines.append(f"- `{ln}`")
-            for rel in sorted(untracked):
+            for rel in filtered_untracked:
                 full = workspace / rel
                 size_info = ""
                 try:
@@ -502,9 +607,10 @@ def compute_cumulative_diff(workspace: Path, state: dict, room_dir: Path) -> str
                     pass
                 lines.append(f"- Added (untracked): `{ask.fwd(full)}`{size_info}")
             diff_chunks: list[str] = []
-            if (diff_proc.stdout or "").strip():
-                diff_chunks.append(diff_proc.stdout.strip())
-            for rel in sorted(untracked):
+            tracked_diff = _filter_git_diff((diff_proc.stdout or "").strip(), excluded_keys)
+            if tracked_diff:
+                diff_chunks.append(tracked_diff)
+            for rel in filtered_untracked:
                 full = workspace / rel
                 try:
                     data = full.read_bytes()
@@ -517,8 +623,8 @@ def compute_cumulative_diff(workspace: Path, state: dict, room_dir: Path) -> str
                         diff_chunks.append(f"--- /dev/null\n+++ b/{rel}\n[binary or large untracked file]\n")
                 except (OSError, UnicodeDecodeError):
                     diff_chunks.append(f"--- /dev/null\n+++ b/{rel}\n[unreadable or non-UTF-8 untracked file]\n")
-            if not name_status and not untracked:
-                return f"Git baseline commit: `{baseline_head[:12]}`\n(no changes since baseline)"
+            if not filtered_status and not filtered_untracked:
+                return f"Git baseline commit: `{baseline_head[:12]}`\n(no changes since baseline){excluded_note}"
             raw_diff = "\n".join(diff_chunks).strip()
             if raw_diff:
                 capped, _ = _cap_text(raw_diff, MAX_DIFF_CHARS)
@@ -526,12 +632,18 @@ def compute_cumulative_diff(workspace: Path, state: dict, room_dir: Path) -> str
                 lines.append("```diff")
                 lines.append(capped.rstrip())
                 lines.append("```")
-            return "\n".join(lines)
+            return "\n".join(lines) + excluded_note
 
-    baseline_snap = load_baseline_snapshot(room_dir)
-    current_snap = snapshot_workspace(workspace)
+    baseline_snap = {
+        k: v for k, v in load_baseline_snapshot(room_dir).items()
+        if _path_key(k.replace("\\", "/")) not in excluded_keys
+    }
+    current_snap = {
+        k: v for k, v in snapshot_workspace(workspace).items()
+        if _path_key(k.replace("\\", "/")) not in excluded_keys
+    }
     delta = compute_delta(baseline_snap, current_snap)
-    return delta["summary_markdown"]
+    return delta["summary_markdown"] + excluded_note
 
 
 def workspace_tree(workspace: Path, limit: int = MAX_TREE_ITEMS) -> str:
@@ -834,19 +946,21 @@ def _enrich_locked_handoffs(locked: list[dict], parsed: list[dict]) -> list[dict
     return enriched
 
 
-def extract_handoff_spec(
+def _extract_handoff_spec_with_source(
     text: str,
     plan_text: str,
     seats: list[str],
     locked_handoffs: list[dict] | None,
     max_turns: int = DEFAULT_HANDOFF_MAX_TURNS,
-) -> tuple[list[dict] | None, str | None]:
-    """Scan reply text and plan_file content for a valid council-handoff JSON array."""
+    *,
+    allow_plan_fallback: bool = True,
+) -> tuple[list[dict] | None, str | None, str | None]:
+    """Scan reply text (and optionally plan_file) for a valid council-handoff JSON array."""
     reply_blocks = _extract_handoff_blocks(_strip_council_file_blocks(text or ""))
-    plan_blocks = _extract_handoff_blocks(plan_text or "")
+    plan_blocks = _extract_handoff_blocks(plan_text or "") if allow_plan_fallback else []
     last_error: str | None = None
 
-    for source_blocks in (reply_blocks, plan_blocks):
+    for source_name, source_blocks in (("reply", reply_blocks), ("plan", plan_blocks)):
         parsed_valid: list[dict] | None = None
         for raw in reversed(source_blocks):
             try:
@@ -862,9 +976,25 @@ def extract_handoff_spec(
                 continue
         if parsed_valid is not None:
             if locked_handoffs:
-                return _enrich_locked_handoffs(locked_handoffs, parsed_valid), None
-            return parsed_valid, None
-    return None, last_error
+                return _enrich_locked_handoffs(locked_handoffs, parsed_valid), None, source_name
+            return parsed_valid, None, source_name
+    return None, last_error, None
+
+
+def extract_handoff_spec(
+    text: str,
+    plan_text: str,
+    seats: list[str],
+    locked_handoffs: list[dict] | None,
+    max_turns: int = DEFAULT_HANDOFF_MAX_TURNS,
+    *,
+    allow_plan_fallback: bool = True,
+) -> tuple[list[dict] | None, str | None]:
+    """Scan reply text and plan_file content for a valid council-handoff JSON array."""
+    parsed, err, _ = _extract_handoff_spec_with_source(
+        text, plan_text, seats, locked_handoffs, max_turns=max_turns, allow_plan_fallback=allow_plan_fallback
+    )
+    return parsed, err
 
 
 def save_handoff_file(room_dir: Path, state: dict) -> Path:
@@ -897,28 +1027,69 @@ def load_handoff_file(path: Path, seats: list[str], default_max_turns: int) -> l
 
 
 def parse_controls(text: str, seats: list[str]) -> tuple[str, str | None]:
-    """Parse STATUS and optional NEXT control lines from the last 1-3 non-blank lines."""
-    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    if not lines:
+    """Parse STATUS and optional NEXT control lines from the end of a reply safely.
+
+    Always inspects the last 1-3 non-blank lines outside fenced code blocks. If no STATUS line
+    was found there (e.g. a trailing disclaimer or divider), scans safely back to line -8,
+    stopping at headings, code fences, or long substantive paragraphs so mid-body examples never match.
+    """
+    annotated: list[tuple[str, bool, bool]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for raw in (text or "").splitlines():
+        stripped = raw.strip()
+        fm = FENCE_DELIM_RE.match(raw)
+        if fm:
+            marker, info = fm.group(1), fm.group(2).strip()
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                annotated.append((stripped, True, True))
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and not info:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                annotated.append((stripped, True, True))
+                continue
+        if stripped:
+            annotated.append((stripped, in_fence, False))
+    if not annotated:
         return "CONTINUE", None
-    tail_lines = lines[-3:]
+
     status_tag: str | None = None
     next_seat: str | None = None
-    for raw_line in reversed(tail_lines):
+    for idx_from_end, (raw_line, fenced, is_delim) in enumerate(reversed(annotated)):
+        if idx_from_end >= 8:
+            break
+        if fenced or is_delim:
+            if idx_from_end >= 3 or is_delim:
+                break
+            continue
+        if idx_from_end >= 3 and status_tag is not None:
+            break
+        if raw_line.startswith("#"):
+            break
         cleaned = raw_line.strip().strip("`*_ ").strip()
         if cleaned.startswith(("- ", "* ")):
             cleaned = cleaned[2:].strip().strip("`*_ ").strip()
-        if status_tag is None:
-            sm = STATUS_RE.match(cleaned)
+        is_explanatory = ("—" in cleaned or " -- " in cleaned)
+        if status_tag is None and not is_explanatory:
+            sm = STATUS_RE.match(cleaned) if idx_from_end < 3 else STATUS_STRICT_RE.match(cleaned)
             if sm:
                 status_tag = sm.group(1).upper()
                 continue
-        if next_seat is None:
-            nm = NEXT_RE.match(cleaned)
+        if next_seat is None and not is_explanatory:
+            nm = NEXT_RE.match(cleaned) if idx_from_end < 3 else NEXT_STRICT_RE.match(cleaned)
             if nm:
                 cand = ask.ALIASES.get(nm.group(1).lower())
                 if cand and cand in seats:
                     next_seat = cand
+                    continue
+        if idx_from_end >= 3 and len(raw_line) > 140:
+            break
     return status_tag or "CONTINUE", next_seat
 
 
@@ -1489,30 +1660,101 @@ def build_ask_argv(
         argv += ["--write", state["workspace"]]
         if seat == "gemini" and state.get("gemini_project_writes"):
             argv += ["--allow", "project-writes"]
-        if state.get("allow_shell") and seat in ("claude", "gemini"):
+        if state.get("allow_shell") and seat in ("claude", "gemini", "codebuddy"):
             argv += ["--allow", "shell"]
         if state.get("own"):
             argv += ["--own"]
     return argv
 
 
+def _extract_outer_timeout(argv: list[str]) -> int:
+    try:
+        idx = argv.index("--timeout")
+        return max(30, int(argv[idx + 1]) + 90)
+    except (ValueError, IndexError):
+        return DEFAULT_TIMEOUT + 90
+
+
+def _kill_active_procs() -> None:
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        if proc.poll() is None:
+            ask.kill_tree(proc)
+
+
+def _install_signal_handlers():
+    """Install SIGINT/SIGTERM cleanup for active child ask.py processes; returns restore callback."""
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    previous: dict[int, object] = {}
+
+    def _on_signal(signum, _frame):
+        _kill_active_procs()
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        except (OSError, ValueError):
+            pass
+
+    def _restore():
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
+
+    return _restore
+
+
 def invoke_ask(argv: list[str], env: dict | None = None) -> dict:
-    proc = subprocess.run(
+    outer_timeout = _extract_outer_timeout(argv)
+    kw: dict = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+        if WINDOWS
+        else {"start_new_session": True}
+    )
+    proc = subprocess.Popen(
         [sys.executable, str(ASK_SCRIPT), *argv],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
         env=env,
+        **kw,
     )
-    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=outer_timeout)
+    except subprocess.TimeoutExpired:
+        gone = ask.kill_tree(proc)
+        note = "" if gone else f" (pid {proc.pid} could not be confirmed stopped)"
+        return {"ok": False, "error": f"ask.py timed out after {outer_timeout} s{note}"}
+    except BaseException:
+        ask.kill_tree(proc)
+        raise
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+    lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
     for line in reversed(lines):
         if line.startswith("{"):
             try:
                 return json.loads(line)
             except ValueError:
                 continue
-    detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:400]
+    detail = (stderr or stdout or f"exit code {proc.returncode}").strip()[:400]
     return {"ok": False, "error": f"ask.py produced no JSON result: {detail}"}
 
 
@@ -1549,12 +1791,17 @@ def launch_watch(room: str, room_dir: Path, open_browser: bool) -> str | None:
     if not open_browser:
         cmd.append("--no-open")
     with open(log_path, "w", encoding="utf-8") as log_file:
+        kw: dict = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+            if WINDOWS
+            else {"start_new_session": True}
+        )
         subprocess.Popen(
             cmd,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            start_new_session=(not WINDOWS),
+            **kw,
         )
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
@@ -1680,27 +1927,46 @@ def print_approval_summary(room_dir: Path, state: dict, json_mode: bool) -> None
     _safe_print("\n".join(lines), sys.stdout)
 
 
+def _is_short_confirmation(body: str) -> bool:
+    text = (body or "").strip()
+    if not text:
+        return True
+    return len(text) <= 80 and bool(SHORT_CONFIRM_RE.match(text))
+
+
 def build_step_summary(state: dict, step: dict) -> str:
-    """Build concise formal handoff summary from the latest turns of both seats in this step."""
+    """Build concise formal handoff summary, walking back past short confirmation-only turns."""
     channel = step["channel"]
     pair = step["pair"]
-    latest: dict[str, dict] = {}
+    by_seat: dict[str, list[dict]] = {}
     for ev in state.get("events", []):
         if ev.get("type") == "turn" and ev.get("channel") == channel and ev.get("ok") is not False:
             seat = ev.get("seat")
             if seat in pair:
-                latest[seat] = ev
+                by_seat.setdefault(seat, []).append(ev)
     parts: list[str] = []
     per_seat_budget = max(400, (MAX_STEP_SUMMARY_CHARS - 120) // max(len(pair), 1))
     for seat in pair:
-        ev = latest.get(seat)
-        if not ev:
+        turns = by_seat.get(seat) or []
+        if not turns:
             continue
+        chosen = turns[-1]
+        chosen_body = strip_trailing_controls(chosen.get("text") or "")
+        if _is_short_confirmation(chosen_body):
+            for cand in reversed(turns[:-1]):
+                cand_body = strip_trailing_controls(cand.get("text") or "")
+                if not _is_short_confirmation(cand_body):
+                    chosen = cand
+                    chosen_body = cand_body
+                    break
         who = DISPLAY_NAMES.get(seat, seat)
-        body = strip_trailing_controls(ev.get("text") or "")
-        if len(body) > per_seat_budget:
-            body = body[:per_seat_budget].rstrip() + "..."
-        parts.append(f"**{who} (Turn {ev.get('peer_turn')}):** {body}" if body else f"**{who} (Turn {ev.get('peer_turn')}):** DONE")
+        if len(chosen_body) > per_seat_budget:
+            chosen_body = chosen_body[:per_seat_budget].rstrip() + "..."
+        parts.append(
+            f"**{who} (Turn {chosen.get('peer_turn')}):** {chosen_body}"
+            if chosen_body
+            else f"**{who} (Turn {chosen.get('peer_turn')}):** DONE"
+        )
     summary = "\n\n".join(parts).strip()
     if len(summary) > MAX_STEP_SUMMARY_CHARS:
         summary = summary[:MAX_STEP_SUMMARY_CHARS].rstrip() + "..."
@@ -1793,6 +2059,7 @@ def _execute_turn(
             "files_changed": files_changed,
             "diff_summary": delta["summary_markdown"],
             "checkpoint": None,
+            "usage": res.get("usage"),
         }, ctx=ctx)
         return {
             "ok": False,
@@ -1806,6 +2073,7 @@ def _execute_turn(
             "rejected_files": [],
             "checkpoint": None,
             "turn_seq": None,
+            "can_continue": False,
         }
 
     answer_path = res.get("answer")
@@ -1872,6 +2140,7 @@ def _execute_turn(
         "diff_summary": delta["summary_markdown"],
         "checkpoint": checkpoint_sha,
         "warning": res.get("warning"),
+        "usage": res.get("usage"),
     }, ctx=ctx)
 
     cp_note = f" checkpoint={checkpoint_sha}" if checkpoint_sha else ""
@@ -1907,6 +2176,7 @@ def _execute_turn(
         "rejected_files": rejected_files,
         "checkpoint": checkpoint_sha,
         "turn_seq": turn_seq,
+        "can_continue": bool(res.get("can_continue")),
     }
 
 
@@ -1992,7 +2262,7 @@ def run_roundtable_dialogue(
             log_line(f"[turn {turn_no}] {seat_name} FAILED: {outcome['error']}", json_mode)
             break
 
-        state.setdefault("last_seen_seq", {})[seat] = outcome["turn_seq"]
+        state.setdefault("last_seen_seq", {})[seat] = outcome["turn_seq"] if outcome["can_continue"] else 0
         state["turn_count"] = turn_no
         state["next_seat_index"] = (state["next_seat_index"] + 1) % len(seats)
         status_tag = outcome["status_tag"]
@@ -2146,26 +2416,41 @@ def _run_phase_discuss(
             log_line(f"[discuss t{turn_no}] {seat_name} FAILED: {outcome['error']}", json_mode)
             return "stop", code
 
-        # Scan reply text and plan_file for council-handoff spec
+        # Scan reply text and (only when appropriate) plan_file for council-handoff spec.
+        # Once a reply overrides handoffs, later confirming turns with an untouched plan_file
+        # must not silently overwrite those reply-updated handoffs with stale plan blocks.
         plan_path = workspace / plan_file
         plan_text = plan_path.read_text(encoding="utf-8", errors="replace") if plan_path.is_file() else ""
+        plan_sha = hashlib.sha256(plan_text.encode("utf-8")).hexdigest() if plan_text else ""
+        plan_changed = (
+            plan_file in outcome["written_files"]
+            or plan_sha != state.get("plan_handoff_sha")
+        )
+        allow_plan_fallback = (
+            not state.get("handoffs")
+            or state.get("handoffs_source") != "reply"
+            or plan_changed
+        )
         locked_handoffs = state.get("handoffs") if state.get("handoffs_locked") else None
-        parsed_handoffs, parse_err = extract_handoff_spec(
+        parsed_handoffs, parse_err, source_name = _extract_handoff_spec_with_source(
             outcome["answer_text"],
             plan_text,
             seats,
             locked_handoffs,
             max_turns=int(state.get("handoff_max_turns") or DEFAULT_HANDOFF_MAX_TURNS),
+            allow_plan_fallback=allow_plan_fallback,
         )
         if parsed_handoffs is not None:
             state["handoffs"] = parsed_handoffs
+            state["handoffs_source"] = source_name
+            state["plan_handoff_sha"] = plan_sha
             save_handoff_file(room_dir, state)
             _recompute_total_max_turns(state)
             handoff_parse_error = None
         elif parse_err:
             handoff_parse_error = parse_err
 
-        state.setdefault("last_seen_seq", {})[seat] = outcome["turn_seq"]
+        state.setdefault("last_seen_seq", {})[seat] = outcome["turn_seq"] if outcome["can_continue"] else 0
         state["turn_count"] = turn_no
         state["discuss_turn_count"] = next_dturn
         status_tag = outcome["status_tag"]
@@ -2372,7 +2657,9 @@ def _run_phase_handoffs(
                 log_line(f"[step {step['index']} t{turn_no}] {seat_name} FAILED: {outcome['error']}", json_mode)
                 return "stop", code
 
-            step.setdefault("last_seen_seq", {s: 0 for s in pair})[seat] = outcome["turn_seq"]
+            step.setdefault("last_seen_seq", {s: 0 for s in pair})[seat] = (
+                outcome["turn_seq"] if outcome["can_continue"] else 0
+            )
             step["turn_count"] = next_sturn
             step["next_seat_index"] = (int(step.get("next_seat_index", 0)) + 1) % len(pair)
             state["turn_count"] = turn_no
@@ -2550,7 +2837,9 @@ def _run_phase_review(
             log_line(f"[review t{turn_no}] {seat_name} FAILED: {outcome['error']}", json_mode)
             return "stop", code
 
-        review_state.setdefault("last_seen_seq", {s: 0 for s in seats})[seat] = outcome["turn_seq"]
+        review_state.setdefault("last_seen_seq", {s: 0 for s in seats})[seat] = (
+            outcome["turn_seq"] if outcome["can_continue"] else 0
+        )
         review_state["turn_count"] = next_rturn
         state["turn_count"] = turn_no
         status_tag = outcome["status_tag"]
@@ -2627,6 +2916,8 @@ def run_staged_dialogue(
     json_mode: bool = False,
     quiet: bool = False,
 ) -> int:
+    if (state.get("phase") or "discuss") not in ("discuss", "handoff", "review"):
+        return 0
     ensure_room_json(room_dir, state)
     dialogue_path = room_dir / "dialogue.json"
     stop_flag = room_dir / "stop.flag"
@@ -2668,13 +2959,26 @@ def run_dialogue(
     json_mode: bool = False,
     quiet: bool = False,
 ) -> int:
-    if state.get("workflow", "roundtable") == "staged":
-        return run_staged_dialogue(
+    dialogue_path = room_dir / "dialogue.json"
+    try:
+        if state.get("workflow", "roundtable") == "staged":
+            return run_staged_dialogue(
+                room_dir, state, allow_main_checkpoint=allow_main_checkpoint, json_mode=json_mode, quiet=quiet
+            )
+        return run_roundtable_dialogue(
             room_dir, state, allow_main_checkpoint=allow_main_checkpoint, json_mode=json_mode, quiet=quiet
         )
-    return run_roundtable_dialogue(
-        room_dir, state, allow_main_checkpoint=allow_main_checkpoint, json_mode=json_mode, quiet=quiet
-    )
+    except (KeyboardInterrupt, SystemExit):
+        if state.get("status") == "running":
+            state["status"] = "stopped"
+            state["stop_reason"] = "interrupted"
+            state["active_turn"] = None
+            state["updated"] = now_iso()
+            try:
+                write_json_atomic(dialogue_path, state)
+            except OSError:
+                pass
+        raise
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2774,6 +3078,17 @@ def _handle_resume(args, room_dir: Path, state: dict, message: str) -> None:
     if args.approve and phase != "awaiting_approval":
         raise DialogueError(f"--approve is only valid when phase is 'awaiting_approval' (current phase: '{phase}').")
 
+    if phase == "done":
+        if args.handoffs:
+            raise DialogueError(
+                f"Room '{state['room']}' is already finished (phase='done'). "
+                "Start a new room to run additional handoffs."
+            )
+        raise DialogueError(
+            f"Room '{state['room']}' is already finished (phase='done'). "
+            "No further turns or messages can be applied; start a new room instead."
+        )
+
     if phase == "awaiting_approval":
         if args.approve:
             plan_file = state.get("plan_file") or DEFAULT_PLAN_FILE
@@ -2788,6 +3103,23 @@ def _handle_resume(args, room_dir: Path, state: dict, message: str) -> None:
                 state["handoffs"] = load_handoff_file(handoff_file, seats, default_hcap)
             elif not state.get("handoffs"):
                 raise DialogueError(f"Cannot approve: no handoff steps found in dialogue.json or {handoff_file}.")
+            # Route any stale Phase 1 Watch inbox notes into #group:discuss BEFORE entering Phase 2,
+            # so they never silently leak into the private Phase 2 Step 1 DM channel.
+            discuss_ctx = {
+                "stage": "discuss",
+                "channel": "group:discuss",
+                "channel_label": "Group Discussion",
+                "visible_to": list(seats),
+            }
+            routed_count = harvest_inbox(room_dir, state, target_ctx=discuss_ctx)
+            if routed_count:
+                notice = (
+                    f"Archived {routed_count} pending Phase 1 Watch note(s) into #group:discuss "
+                    "on --approve so they do not leak into Phase 2 Step 1 DM. "
+                    "To revise Phase 1 with notes, run --resume without --approve."
+                )
+                append_event(state, {"type": "system", "at": time.time(), "text": notice}, ctx=discuss_ctx)
+                log_line(f"[council] {notice}", args.json)
             state["plan_sha256"] = sha256_file(plan_path)
             save_handoff_file(room_dir, state)
             state["phase"] = "handoff"
@@ -2968,7 +3300,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {err}", file=sys.stderr)
         return 2
 
-    lock: Path | None = None
+    lock: list[Path] | Path | None = None
+    restore_signals = _install_signal_handlers()
     try:
         if args.resume:
             room_dir = resolve_room_dir(args.resume)
@@ -2976,8 +3309,19 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(state, dict) or not state.get("workspace") or not state.get("seats"):
                 raise DialogueError(f"No readable dialogue.json found in {room_dir}.")
             message = load_text_arg(args.message, args.message_file, "message")
-            lock = acquire_workspace_lock(room_dir)
+            workspace_path = Path(state["workspace"]).resolve()
+            lock = acquire_workspace_locks(room_dir, workspace_path)
             _handle_resume(args, room_dir, state, message)
+            if "codex" in state["seats"] and (
+                state.get("read_only")
+                or (state.get("workflow") == "staged" and state.get("phase") in ("discuss", "review"))
+            ):
+                codex_cfg = ask.codex_project_config(workspace_path)
+                if codex_cfg:
+                    raise DialogueError(
+                        f"{codex_cfg} has its own Codex config (.codex/config.toml), which may start MCP servers "
+                        "that read-only Codex rounds cannot switch off. Remove codex from --seats or use another workspace."
+                    )
             (room_dir / "stop.flag").unlink(missing_ok=True)
             write_json_atomic(room_dir / "dialogue.json", state)
         else:
@@ -3013,6 +3357,13 @@ def main(argv: list[str] | None = None) -> int:
 
             # Fail fast on gemini/agy subfolder boundaries even in staged mode where Phase 1 is read-only
             gemini_project_writes = validate_workspace(workspace, seats, args.read_only)
+            if "codex" in seats and (args.read_only or workflow == "staged"):
+                codex_cfg = ask.codex_project_config(workspace)
+                if codex_cfg:
+                    raise DialogueError(
+                        f"{codex_cfg} has its own Codex config (.codex/config.toml), which may start MCP servers "
+                        "that read-only Codex rounds cannot switch off. Remove codex from --seats or use another workspace."
+                    )
             if checkpoint:
                 validate_checkpoint_target(workspace, args.allow_main_checkpoint)
 
@@ -3049,7 +3400,7 @@ def main(argv: list[str] | None = None) -> int:
                 locked_steps = parse_handoffs_arg(args.handoffs, seats, handoff_max, start_index=1)
                 handoffs_locked = True
 
-            lock = acquire_workspace_lock(room_dir)
+            lock = acquire_workspace_locks(room_dir, workspace)
             if baseline_git_head is None:
                 save_baseline_snapshot(room_dir, initial_snap)
 
@@ -3208,7 +3559,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        _kill_active_procs()
+        if args.json:
+            print(json.dumps({"ok": False, "error": "interrupted"}))
+        else:
+            print("Error: interrupted", file=sys.stderr)
+        return 130
     finally:
+        restore_signals()
         if lock is not None:
             release_workspace_lock(lock)
 

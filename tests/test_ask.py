@@ -55,7 +55,9 @@ if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['models']):
     sys.exit(0)
 
 codex = argv[:1] == ['exec']
-gemini = '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
+gemini = '--disable-slash-commands' in argv or ('-p' in argv and argv.index('-p') + 1 < len(argv) and 'Read the brief at' in argv[argv.index('-p') + 1])
+codebuddy = '--disallowedTools' in argv or os.environ.get('FAKE_CODEBUDDY') == '1'
+claude_stream = not gemini and not codebuddy and argv[:4] == ['-p', '--output-format', 'stream-json', '--verbose']
 invocation.write_text(json.dumps({
     'argv': argv, 'cwd': os.getcwd(), 'brief': None if gemini else sys.stdin.read(),
     'guest': os.environ.get('COUNCIL_GUEST'),
@@ -96,11 +98,34 @@ elif gemini:
         if case == 'turn_failed':
             result.update(status='ERROR', error='quota exhausted')
         emit({'event': 'result', 'result': result})
-elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'not_a_result':
+elif codebuddy:
+    emit({'type': 'system', 'subtype': 'init', 'session_id': session, 'model': 'deepseek-v4-pro',
+          'tools': ['Read', 'Write', 'Edit', 'Bash', 'PowerShell'], 'mcp_servers': []})
+    emit({'type': 'assistant', 'message': {'content': [
+        {'type': 'thinking', 'thinking': 'Checking files'},
+        {'type': 'tool_use', 'id': 'cb1', 'name': 'Read', 'input': {'file_path': 'src/app.py'}},
+        {'type': 'text', 'text': 'Working on it'},
+    ]}})
+    emit({'type': 'system', 'subtype': 'usage_update', '_meta': {
+        'codebuddy.ai/contextUsed': 6252,
+        'codebuddy.ai/sessionCost': {'total': {'credits': 1.08, 'usage': {'inputTokens': 5740, 'outputTokens': 47}}},
+    }})
+    if case != 'incomplete':
+        emit({'type': 'result', 'subtype': 'success', 'is_error': case == 'turn_failed',
+              'session_id': None if case == 'result_without_id' else session,
+              'result': answer, 'duration_ms': 321,
+              'usage': {'input_tokens': 5740, 'output_tokens': 47},
+              'modelUsage': {'deepseek-v4-pro': {'contextWindow': 1000000, 'maxOutputTokens': 128000}}})
+elif claude_stream and case == 'not_a_result':
     emit({'type': 'assistant', 'session_id': session, 'result': answer})
-elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'no_subtype':
+elif claude_stream and case == 'no_subtype':
     emit({'type': 'result', 'is_error': False, 'session_id': session, 'result': answer})
-elif argv[:3] == ['-p', '--output-format', 'json']:
+elif claude_stream:
+    emit({'type': 'system', 'subtype': 'init', 'session_id': session, 'model': 'claude-init'})
+    emit({'type': 'assistant', 'message': {'content': [
+        {'type': 'thinking', 'thinking': 'Inspecting code'},
+        {'type': 'tool_use', 'id': 't1', 'name': 'Read', 'input': {'file_path': 'a/b.py'}},
+    ]}})
     emit({'type': 'result', 'subtype': 'success', 'is_error': case == 'turn_failed',
           'session_id': session, 'result': answer,
           'modelUsage': {'claude-reported': {'inputTokens': 10}}})
@@ -289,7 +314,7 @@ class AskTests(unittest.TestCase):
                     self.assertIn("--disable-slash-commands", argv)
                     self.assertEqual(option_values(argv, "--mode"), ["accept-edits"])
                 else:
-                    self.assertEqual(argv[:3], ["-p", "--output-format", "json"])
+                    self.assertEqual(argv[:4], ["-p", "--output-format", "stream-json", "--verbose"])
                     self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep,WebSearch,WebFetch")
                     self.assertIn("--strict-mcp-config", argv)
                     self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
@@ -908,6 +933,93 @@ class AskTests(unittest.TestCase):
             settings = ask.codex_user_config()
         self.assertEqual(settings, {"model": "local-model", "model_reasoning_effort": "high", "service_tier": "fast",
                                     "windows": {"sandbox": "elevated"}})
+
+    def test_claude_stream_json_tracks_tools_and_model(self):
+        code, result = self.invoke("claude")
+        self.assert_answer(code, result)
+        self.assertEqual(result["model"], "claude-reported")
+        self.assertEqual(self.meta(result)["rounds"][0]["tools_used"], {"Read": 1})
+
+    def test_codebuddy_readonly_defense_in_depth_flags_and_settings(self):
+        with patch.dict(os.environ, {"FAKE_CODEBUDDY": "1"}):
+            code, first = self.invoke("codebuddy", extra=("--model", "deepseek-v4-pro", "--effort", "high"))
+        self.assert_answer(code, first)
+        self.assertEqual(first["seat"], "codebuddy")
+        self.assertEqual(first["model"], "deepseek-v4-pro")
+        self.assertEqual(first["model_source"], "reported by codebuddy")
+        self.assertEqual(first["usage"]["context_used"], 6252)
+        self.assertEqual(first["usage"]["credits"], 1.08)
+        self.assertEqual(first["usage"]["context_window"], 1000000)
+        self.assertEqual(first["usage"]["max_output_tokens"], 128000)
+        self.assertEqual(first["usage"]["duration_ms"], 321)
+        self.assertEqual(self.meta(first)["rounds"][0]["tools_used"], {"Read": 1})
+        launch = self.invocation_record()
+        self.assertEqual(launch["brief"], BRIEF)
+        argv = launch["argv"]
+        self.assertEqual(argv[:4], ["-p", "--output-format", "stream-json", "--verbose"])
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep,WebSearch,WebFetch")
+        disallowed = set(argv[argv.index("--disallowedTools") + 1].split(","))
+        self.assertLessEqual(
+            {"Write", "Edit", "Bash", "PowerShell", "NotebookEdit", "EnterWorktree", "LeaveWorktree",
+             "ComputerUse", "REPL", "CronCreate", "CronDelete", "Agent", "TeamCreate", "CreateColleague"},
+            disallowed,
+        )
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--model") + 1], "deepseek-v4-pro")
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        settings = self.settings(argv)
+        self.assertIs(settings["disableAllHooks"], True)
+        self.assertEqual(
+            settings["permissions"]["deny"],
+            ["Write(*)", "Edit(*)", "Bash(*)", "PowerShell(*)", "NotebookEdit(*)"],
+        )
+        # Follow-up resumes session_id and keeps model/effort.
+        with patch.dict(os.environ, {"FAKE_CODEBUDDY": "1"}):
+            code2, second = self.invoke(extra=("--run-dir", first["run_dir"]))
+        self.assert_answer(code2, second)
+        argv2 = self.invocation_record()["argv"]
+        self.assertEqual(argv2[argv2.index("--resume") + 1], SESSION)
+        self.assertEqual(argv2[argv2.index("--model") + 1], "deepseek-v4-pro")
+        self.assertEqual(argv2[argv2.index("--effort") + 1], "high")
+
+    def test_codebuddy_write_modes_and_shell_allow(self):
+        write = self.root / "cb write"
+        with patch.dict(os.environ, {"FAKE_CODEBUDDY": "1"}):
+            code, res_std = self.invoke("codebuddy", extra=("--write", str(write)))
+            self.assert_answer(code, res_std)
+            argv_std = self.invocation_record()["argv"]
+            self.assertEqual(argv_std[argv_std.index("--tools") + 1], "Read,Glob,Grep,WebSearch,WebFetch,Edit,Write")
+            self.assertIn("Bash", argv_std[argv_std.index("--disallowedTools") + 1].split(","))
+            self.assertIn("Bash(*)", self.settings(argv_std)["permissions"]["deny"])
+            self.assertIs(self.settings(argv_std)["disableAllHooks"], True)
+
+            code, res_sh = self.invoke("codebuddy", extra=("--write", str(write), "--allow", "shell"))
+            self.assert_answer(code, res_sh)
+            argv_sh = self.invocation_record()["argv"]
+            self.assertIn("Bash", argv_sh[argv_sh.index("--tools") + 1].split(","))
+            self.assertNotIn("Bash", argv_sh[argv_sh.index("--disallowedTools") + 1].split(","))
+            self.assertNotIn("Bash(*)", self.settings(argv_sh)["permissions"]["deny"])
+
+            code, res_own = self.invoke("codebuddy", extra=("--write", str(write), "--own"))
+            self.assert_answer(code, res_own)
+            argv_own = self.invocation_record()["argv"]
+            for flag in ("--tools", "--disallowedTools", "--strict-mcp-config", "--setting-sources", "--permission-mode"):
+                self.assertNotIn(flag, argv_own)
+
+    def test_codebuddy_result_required_for_session_and_errors(self):
+        with patch.dict(os.environ, {"FAKE_CODEBUDDY": "1"}):
+            code, res_noid = self.invoke("codebuddy", case="result_without_id")
+            self.assert_answer(code, res_noid)
+            self.assertIs(res_noid["can_continue"], False)
+            code, res_err = self.invoke("codebuddy", case="turn_failed")
+            self.assert_failure(code, res_err)
+            self.assertIn("codebuddy ended with an error", res_err["error"])
+            self.assertIsNotNone(res_err["partial_answer"])
+            code, res_inc = self.invoke("codebuddy", case="incomplete")
+            self.assert_failure(code, res_inc)
+            self.assertIn("no result", res_inc["error"])
 
     def test_codex_user_config_fallback_ignores_keys_under_a_commented_table_header(self):
         # A comment after a valid table header makes its keys look top level to the fallback parser.

@@ -1,0 +1,20 @@
+{
+  "name": "council-desktop",
+  "version": "4.0.0",
+  "description": "Council multi-agent desktop application shell",
+  "private": true,
+  "main": "main.js",
+  "author": "Council Contributors",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "icons": "python generate_icons.py",
+    "check": "node --check main.js && node --check preload.js",
+    "pack": "electron-builder --win dir --x64",
+    "dist": "electron-builder --win dir portable --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  }
+}

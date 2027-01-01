@@ -10,9 +10,10 @@ MAX_PRIOR = 10
 PRIOR_CHARS = 12_000
 FOCUS_CHARS = 4_000
 PHASES = {"review": "Plan review", "build": "Build", "inspect": "Inspection"}
-NAMES = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini"}
+NAMES = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini", "codebuddy": "CodeBuddy"}
 ALIASES = {"claude": r"Claude(?: Code)?", "codex": r"(?:OpenAI )?Codex",
-           "gemini": r"(?:Google )?(?:Gemini|Antigravity)"}
+           "gemini": r"(?:Google )?(?:Gemini|Antigravity)",
+           "codebuddy": r"(?:Tencent )?CodeBuddy"}
 
 
 def excerpt(text, limit):
@@ -135,7 +136,14 @@ def context_for(state, target):
         row = contribution(prior[i], min(3_200, budget // (len(keep) - used)))
         rows[i] = row
         budget -= len(row["text"])
-    return {"discussion": [rows[i] for i in sorted(rows)], "selected": selected, "omitted": n - len(rows)}
+    result = {"discussion": [rows[i] for i in sorted(rows)], "selected": selected, "omitted": n - len(rows)}
+    task_item = next((item for item in state["items"] if item.get("type") == "task" and (item.get("text") or "").strip()), None)
+    if task_item is not None:
+        task_text = excerpt(task_item["text"].strip(), 2_000)
+        for provider, replacement in aliases.items():
+            task_text = re.sub(r"\b" + ALIASES[provider] + r"\b", replacement, task_text, flags=re.I)
+        result["task"] = task_text
+    return result
 
 
 def brief(context, concern):

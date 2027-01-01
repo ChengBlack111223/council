@@ -26,7 +26,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import challenge  # noqa: E402
@@ -34,9 +34,14 @@ import runner as plan_runner  # noqa: E402
 
 TOKEN = secrets.token_urlsafe(24)
 ROOT = Path.home() / ".council" / "rooms"
+APP_MODE = False
 WINDOWS_CLAUDE_LOGIN = None  # no session override: the probe and standalone Ask use the saved choice
 MAX_TEXT = 400_000          # the most of one brief or answer sent to the page
 MAX_STEPS = 400             # the most activity lines kept per round
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+_API_MOD = None
+_API_CTX = None
+_API_LOCK = threading.Lock()
 
 
 def read_text(path, limit=MAX_TEXT):
@@ -192,6 +197,61 @@ def parse_events(path, seat):
                 elif kind in ("web_search", "mcp_tool_call"):
                     put(key, kind="web" if kind == "web_search" else "tool",
                         text=str(item.get("query") or item.get("tool") or kind)[:240], state="ok" if done else "run")
+            elif seat in ("claude", "codebuddy"):
+                etype = event.get("type")
+                subtype = event.get("subtype")
+                if etype == "system" and subtype == "init":
+                    if event.get("model"):
+                        model = event.get("model")
+                elif etype == "system" and subtype == "usage_update":
+                    meta_obj = event.get("_meta") or {}
+                    if isinstance(meta_obj, dict):
+                        ctx_used = meta_obj.get("codebuddy.ai/contextUsed")
+                        session_cost = meta_obj.get("codebuddy.ai/sessionCost")
+                        total_cost = session_cost.get("total") if isinstance(session_cost, dict) else None
+                        credits = total_cost.get("credits") if isinstance(total_cost, dict) else None
+                        parts = []
+                        if ctx_used is not None:
+                            parts.append(f"ctx {ctx_used}")
+                        if credits is not None:
+                            parts.append(f"{credits} credits")
+                        if parts:
+                            put(("u", seat), kind="usage", text=" · ".join(parts), state="ok")
+                elif etype == "assistant":
+                    content = (event.get("message") or {}).get("content") or []
+                    if isinstance(content, list):
+                        for idx, block in enumerate(content):
+                            if not isinstance(block, dict):
+                                continue
+                            btype = block.get("type")
+                            if btype == "thinking" and block.get("thinking"):
+                                put(("th", len(order)), kind="think", text=str(block["thinking"])[:400], state="ok")
+                            elif btype == "text" and block.get("text"):
+                                put(("tx", len(order)), kind="say", text=str(block["text"])[:1200], state="ok")
+                            elif btype == "tool_use":
+                                name = str(block.get("name") or "tool")
+                                inp = block.get("input") or {}
+                                target = (inp.get("file_path") or inp.get("path") or inp.get("pattern")
+                                          or inp.get("command") or inp.get("query") or inp.get("url") or "")
+                                kind = {"Read": "read", "Glob": "read", "Grep": "read",
+                                        "Write": "write", "Edit": "write", "NotebookEdit": "write",
+                                        "Bash": "cmd", "PowerShell": "cmd",
+                                        "WebSearch": "web", "WebFetch": "web"}.get(name, "tool")
+                                text = short(target) if kind in ("read", "write") else str(target)[:240]
+                                key = ("tu", block.get("id") or f"{len(order)}-{idx}")
+                                put(key, kind=kind, text=text or name, state="ok", tool=name)
+                elif etype == "user":
+                    content = (event.get("message") or {}).get("content") or []
+                    if isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                                tu_id = block.get("tool_use_id")
+                                if tu_id and ("tu", tu_id) in steps:
+                                    steps[("tu", tu_id)]["state"] = "no"
+                elif etype == "result" and not model:
+                    mu = event.get("modelUsage")
+                    if isinstance(mu, dict) and mu:
+                        model = next(iter(mu.keys()))
     lines = [steps[k] for k in order][-MAX_STEPS:]
     return lines, model
 
@@ -239,7 +299,7 @@ def formal_turn(folder, index, info):
         status = "running" if round_running(folder) else "pending"
     response = result.get("response") if status == "done" else None
     review = response if isinstance(response, dict) else {}
-    steps, model = parse_events(folder / "stdout.txt", seat) if seat != "claude" else ([], None)
+    steps, model = parse_events(folder / "stdout.txt", seat)
     observed = result.get("observed_models") or []
     question = info.get("message") or {"review": "Review the plan", "build": "Build the work order",
                                       "inspect": "Inspect the changes"}[mode]
@@ -581,6 +641,8 @@ def room_state(folder):
     workflow = (dialogue.get("workflow") or "roundtable") if isinstance(dialogue, dict) else None
     phase = (dialogue.get("phase") or ("discuss" if workflow == "staged" else "roundtable")) if isinstance(dialogue, dict) else None
     active_turn = dialogue.get("active_turn") if isinstance(dialogue, dict) and isinstance(dialogue.get("active_turn"), dict) else None
+    dialogue_live = isinstance(dialogue, dict) and round_running(folder, "workspace.lock")
+    effective_active = active_turn if (dialogue_live and dialogue.get("status") == "running") else None
     active_ch = active_channel_info(dialogue) if isinstance(dialogue, dict) else None
     default_ch = {"stage": "roundtable", "channel": "group", "channel_label": "Group Chat",
                   "visible_to": list(dialogue.get("seats") or [])} if isinstance(dialogue, dict) and workflow != "staged" else active_ch
@@ -656,19 +718,20 @@ def room_state(folder):
             hashlib.sha256(str(run).encode()).hexdigest()[:16],
             peer_events=peer_events,
             unique_seat_turns=unique_seat_turns,
-            active_turn=active_turn,
+            active_turn=effective_active,
             default_channel=default_ch,
         )
         items += rounds
         if rounds and seat not in seats:
             seats.append(seat)
 
-    # Synthesize a live bubble when active_turn is recorded before rN-brief.md hits disk.
-    if isinstance(dialogue, dict) and active_turn and dialogue.get("status") == "running" and active_turn.get("seat"):
-        a_seat = active_turn["seat"]
-        a_ch = active_turn.get("channel")
-        a_turn = active_turn.get("peer_turn")
-        a_dir = active_turn.get("run_dir")
+    # Synthesize a live bubble only when workspace.lock confirms dialogue.py is alive,
+    # so a crashed dialogue.py never leaves a ghost Live state.
+    if isinstance(dialogue, dict) and effective_active and effective_active.get("seat"):
+        a_seat = effective_active["seat"]
+        a_ch = effective_active.get("channel")
+        a_turn = effective_active.get("peer_turn")
+        a_dir = effective_active.get("run_dir")
         a_dir_norm = None
         if a_dir:
             try:
@@ -699,7 +762,7 @@ def room_state(folder):
                 "answer": "",
                 "run_dir": a_dir_norm,
             }
-            apply_channel_fields(synth, active_turn)
+            apply_channel_fields(synth, effective_active)
             items.append(synth)
             if a_seat not in seats:
                 seats.append(a_seat)
@@ -786,10 +849,19 @@ def room_state(folder):
         apply_channel_fields(sys_item, ev)
         items.append(sys_item)
 
-    items.sort(key=lambda item: (item.get("at") or 0,
-                                 0 if item.get("seq") is not None else 1,
-                                 item.get("seq") or 0,
-                                 item.get("peer_turn") or 0))
+    if is_peer:
+        def peer_sort_key(item):
+            if item.get("type") == "task":
+                return (0, 0, 0, 0)
+            if item.get("seq") is not None:
+                return (1, int(item["seq"]), 0, item.get("peer_turn") or 0)
+            return (2, 0, item.get("at") or 0, item.get("peer_turn") or 0)
+        items.sort(key=peer_sort_key)
+    else:
+        items.sort(key=lambda item: (item.get("at") or 0,
+                                     0 if item.get("seq") is not None else 1,
+                                     item.get("seq") or 0,
+                                     item.get("peer_turn") or 0))
     working = [i["seat"] for i in items if i["type"] == "turn" and i["status"] == "running"]
     out = {"name": about.get("name") or folder.name, "host": about.get("host"), "seats": seats,
            "items": items, "working": working}
@@ -842,15 +914,15 @@ def room_state(folder):
             "auto_handoff": bool(dialogue.get("auto_handoff")),
             "review_turn_count": review_state.get("turn_count", 0),
             "review_max_turns": review_state.get("max_turns", dialogue.get("review_max_turns", 6)),
-            "active_turn": active_turn,
-            "channels": build_channels(dialogue, items, active_turn, active_ch),
+            "active_turn": effective_active,
+            "channels": build_channels(dialogue, items, effective_active, active_ch),
         }
     return out
 
 
 def stamp(folder):
     """A cheap fingerprint of a room, so the page only redraws when something changed."""
-    total, live = 0, ""
+    total, live = 0, "L" if round_running(folder, "workspace.lock") else "0"
     places = [folder, folder / "inbox", folder / "inbox" / "seen", folder / "runs"]
     for job in challenge_jobs(folder):
         places.append(job)
@@ -923,11 +995,12 @@ def stop_rounds(folder):
     dialogue = read_json(folder / "dialogue.json")
     about = read_json(folder / "room.json") or {}
     is_peer = isinstance(dialogue, dict) or about.get("mode") == "peer"
+    dialogue_live = isinstance(dialogue, dict) and round_running(folder, "workspace.lock")
     flag_written = False
-    if is_peer:
+    if is_peer and dialogue_live:
         try:
             (folder / "stop.flag").write_text("stopped\n", encoding="utf-8")
-            flag_written = isinstance(dialogue, dict) and (dialogue.get("status") == "running" or bool(dialogue.get("active_turn")))
+            flag_written = dialogue.get("status") == "running" or bool(dialogue.get("active_turn"))
         except OSError:
             pass
     stopped, trouble = 0, []
@@ -937,7 +1010,7 @@ def stop_rounds(folder):
         try:
             pid = int((run / "round.lock").read_text(encoding="utf-8").strip())
             if os.name == "nt":
-                done = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20)
+                done = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20, **_NO_WINDOW)
                 if done.returncode != 0:
                     trouble.append((done.stderr or done.stdout).decode("utf-8", "replace").strip()[:200])
                     continue
@@ -954,6 +1027,57 @@ def stop_rounds(folder):
     return stopped, "; ".join(trouble)
 
 
+def _get_council_api():
+    """Lazily import council_server.api and create a shared ServerContext when available."""
+    global _API_MOD, _API_CTX
+    with _API_LOCK:
+        if _API_MOD is not None:
+            return _API_MOD, _API_CTX
+        try:
+            import council_server.api as api_mod
+        except Exception:
+            return None, None
+        ctx = None
+        if hasattr(api_mod, "build_context"):
+            try:
+                ctx = api_mod.build_context(
+                    rooms_root=ROOT,
+                    token=TOKEN,
+                    dist_dir=UI / "dist",
+                )
+            except Exception:
+                ctx = None
+        _API_MOD = api_mod
+        _API_CTX = ctx
+        return _API_MOD, _API_CTX
+
+
+def _try_delegate_v2(handler, method, path, query, raw_body=None):
+    """Delegate /api/v2/*, /app/* (and / under --app) to council_server.api when importable."""
+    api_mod, ctx = _get_council_api()
+    if api_mod is None or ctx is None:
+        return False
+    if raw_body is None and hasattr(api_mod, "mount_handler"):
+        if api_mod.mount_handler(handler, ctx, serve_spa_root=(APP_MODE and path == "/")):
+            return True
+    if hasattr(api_mod, "dispatch_request"):
+        result = api_mod.dispatch_request(method, path, query, handler.headers, raw_body, ctx)
+        if result is None:
+            return False
+        if isinstance(result, tuple) and len(result) == 3:
+            status, ctype, body = result
+            data = body if isinstance(body, (bytes, bytearray)) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            handler.send_response(status)
+            handler.send_header("Content-Type", ctype if isinstance(ctype, str) else "application/json; charset=utf-8")
+            handler.send_header("Content-Length", str(len(data)))
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            handler.wfile.write(data)
+            return True
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "CouncilLive"
 
@@ -961,8 +1085,30 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def local(self):
-        host = (self.headers.get("Host") or "").split(":")[0].strip("[]").lower()
-        return host in ("127.0.0.1", "localhost", "::1")
+        raw = (self.headers.get("Host") or "").strip()
+        if not raw:
+            return False
+        if raw == "::1":
+            return True
+        try:
+            hostname = urlsplit(f"//{raw}").hostname
+        except ValueError:
+            return False
+        return bool(hostname and hostname.lower() in ("127.0.0.1", "localhost", "::1"))
+
+    def _read_body(self):
+        try:
+            length = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            length = 0
+        return self.rfile.read(min(length, 2_000_000))
+
+    def _wants_v2(self, path):
+        if path.startswith("/api/v2/") or path == "/api/v2" or path == "/app" or path.startswith("/app/"):
+            return True
+        if APP_MODE and path == "/":
+            return True
+        return False
 
     def send(self, code, body, kind="application/json; charset=utf-8"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
@@ -981,6 +1127,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, {"error": "local only"})
         url = urlparse(self.path)
         query = parse_qs(url.query)
+        if self._wants_v2(url.path):
+            if _try_delegate_v2(self, "GET", url.path, query):
+                return
+            if url.path != "/":
+                return self.send(503, {"error": "council_server.api not available"})
         if url.path == "/":
             return self.send(200, PAGE.replace("__TOKEN__", TOKEN)
                              .encode("utf-8"), "text/html; charset=utf-8")
@@ -1007,14 +1158,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
+        url = urlparse(self.path)
+        query = parse_qs(url.query)
+        if url.path.startswith("/api/v2/") or url.path == "/api/v2":
+            if not self.local():
+                return self.send(403, {"error": "local only"})
+            # Let council_server.api.mount_handler read rfile and enforce its Origin/token rules directly.
+            if _try_delegate_v2(self, "POST", url.path, query, raw_body=None):
+                return
+            return self.send(503, {"error": "council_server.api not available"})
         # Read what was sent before answering, even to refuse: closing with it unread resets the connection.
-        try:
-            length = max(0, int(self.headers.get("Content-Length") or 0))
-        except ValueError:
-            length = 0
-        raw = self.rfile.read(min(length, 200_000))
+        raw = self._read_body()
         origin = self.headers.get("Origin")
-        if not self.local() or (origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost")):
+        if not self.local() or (origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1")):
             return self.send(403, {"error": "local only"})
         if not secrets.compare_digest(self.headers.get("X-Council-Token") or "", TOKEN):
             return self.send(403, {"error": "bad token"})
@@ -1066,6 +1222,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"ok": stopped > 0 and not trouble, "stopped": stopped, "detail": trouble})
         self.send(404, {"error": "not found"})
 
+    def _delegate_mutating(self, method):
+        url = urlparse(self.path)
+        query = parse_qs(url.query)
+        if not self.local():
+            return self.send(403, {"error": "local only"})
+        if url.path.startswith("/api/v2/") or url.path == "/api/v2":
+            if _try_delegate_v2(self, method, url.path, query, raw_body=None):
+                return
+            return self.send(503, {"error": "council_server.api not available"})
+        self.send(404, {"error": "not found"})
+
+    def do_PATCH(self):
+        return self._delegate_mutating("PATCH")
+
+    def do_PUT(self):
+        return self._delegate_mutating("PUT")
+
+    def do_DELETE(self):
+        return self._delegate_mutating("DELETE")
+
+    def do_OPTIONS(self):
+        return self._delegate_mutating("OPTIONS")
+
 
 UI = Path(__file__).with_name("watch")
 PAGE = ((UI / "index.html").read_text(encoding="utf-8")
@@ -1073,17 +1252,19 @@ PAGE = ((UI / "index.html").read_text(encoding="utf-8")
 
 
 def main():
-    global ROOT, WINDOWS_CLAUDE_LOGIN
+    global ROOT, WINDOWS_CLAUDE_LOGIN, APP_MODE
     parser = argparse.ArgumentParser(description="Watch Council rooms live in the browser.")
     parser.add_argument("--root", help="folder that holds rooms (default: ~/.council/rooms, or COUNCIL_HOME/rooms)")
     parser.add_argument("--port", type=int, default=5879, help="port to try first (default 5879)")
     parser.add_argument("--demo", action="store_true", help="Open a scripted replay. No model calls.")
     parser.add_argument("--room", help="Open a specific room by id.")
+    parser.add_argument("--app", action="store_true", help="Serve the v2 web app at / when council_server.api is available.")
     parser.add_argument("--no-open", action="store_true", help="do not open the browser")
     parser.add_argument("--windows-claude-login", action=argparse.BooleanOptionalAction,
                         help="Override the saved Windows Claude login preference for this viewer session.")
     args = parser.parse_args()
     WINDOWS_CLAUDE_LOGIN = args.windows_claude_login
+    APP_MODE = bool(args.app)
     home = Path(os.environ.get("COUNCIL_HOME") or os.environ.get("JURY_HOME") or Path.home() / ".council")
     ROOT = Path(args.root).resolve() if args.root else (home / "rooms").resolve()
     server = None

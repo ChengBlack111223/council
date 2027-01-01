@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var stored = localStorage.getItem('color-scheme');
+        if (stored === 'light' || stored === 'dark') {
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.setAttribute('content', stored);
+        }
+      } catch (e) {}
+    </script>
+    <script>
+      try {
+        var rawPrefs = localStorage.getItem('council-ui-prefs');
+        if (rawPrefs) {
+          var p = JSON.parse(rawPrefs);
+          if (p && typeof p === 'object') {
+            var root = document.documentElement;
+            var fonts = {
+              system: '"Segoe UI", "PingFang SC", "Microsoft YaHei", "SF Pro Text", system-ui, -apple-system, sans-serif',
+              sans: '"Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif',
+              serif: '"Charter", "Georgia", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun", serif',
+              mono: '"Cascadia Code", "JetBrains Mono", "Consolas", ui-monospace, SFMono-Regular, monospace'
+            };
+            var widths = { standard: '780px', wide: '960px', full: '100%' };
+            var densities = { compact: 1, comfortable: 1, spacious: 1 };
+            if (p.density && densities[p.density]) root.dataset.density = p.density;
+            if (p.font_family && fonts[p.font_family]) root.style.setProperty('--font-sans', fonts[p.font_family]);
+            if (typeof p.msg_font_size === 'number' && p.msg_font_size >= 12 && p.msg_font_size <= 20) {
+              root.style.setProperty('--msg-font-size', p.msg_font_size + 'px');
+            }
+            if (typeof p.code_font_size === 'number' && p.code_font_size >= 10 && p.code_font_size <= 18) {
+              root.style.setProperty('--code-font-size', p.code_font_size + 'px');
+            }
+            if (p.chat_max_width && widths[p.chat_max_width]) {
+              root.style.setProperty('--chat-max-w', widths[p.chat_max_width]);
+            }
+            if (typeof p.zoom_percent === 'number' && p.zoom_percent >= 75 && p.zoom_percent <= 150) {
+              var z = Math.round(p.zoom_percent);
+              root.style.setProperty('--ui-zoom', z + '%');
+              if (z !== 100) root.style.zoom = z + '%';
+            }
+          }
+        }
+      } catch (e) {}
+    </script>
+    <title>Council — 多 Agent 协同群聊</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

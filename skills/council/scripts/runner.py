@@ -25,7 +25,8 @@ import uuid
 PROVIDERS = ("claude", "codex", "gemini")
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
-EXECUTABLE = {"claude": "claude", "codex": "codex", "gemini": "agy"}
+EXECUTABLE = {"claude": "claude", "codex": "codex", "gemini": "agy", "codebuddy": "codebuddy"}
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 SEVERITIES = ("high", "medium", "low")
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -230,10 +231,25 @@ def cli_prefix(provider: str, override: str | None = None) -> list[str]:
         raise RunError(f"{EXECUTABLE[provider]} is not on PATH. Install and authenticate its CLI first.")
     path = Path(executable)
     if os.name == "nt" and path.suffix.lower() in (".cmd", ".bat", ".ps1"):
-        if provider not in ("codex", "claude"):
-            # Only the two npm shims are understood; never guess another CLI's entry point.
+        if provider not in ("codex", "claude", "codebuddy"):
+            # Only the known npm shims are understood; never guess another CLI's entry point.
             raise RunError(f"Cannot safely launch {path}. Put the native {EXECUTABLE[provider]} "
                            "executable on PATH, or pass it with --cli.")
+        if provider == "codebuddy":
+            package = path.parent / "node_modules" / "@tencent-ai/codebuddy-code"
+            native = package / "bin" / "codebuddy.exe"
+            if native.is_file():
+                return [str(native)]
+            entry = package / "bin" / "codebuddy"
+            if not entry.is_file():
+                alt = package / "bin" / "codebuddy.js"
+                if alt.is_file():
+                    entry = alt
+            local_node = path.parent / "node.exe"
+            node = str(local_node) if local_node.is_file() else shutil.which("node")
+            if node and entry.is_file():
+                return [node, str(entry)]
+            raise RunError(f"Cannot safely launch {path}. Put the native CLI executable on PATH.")
         package = path.parent / "node_modules" / (
             "@openai/codex" if provider == "codex" else "@anthropic-ai/claude-code")
         native = package / "bin" / f"{provider}.exe"
@@ -248,7 +264,7 @@ def cli_prefix(provider: str, override: str | None = None) -> list[str]:
 
 
 def git(repo: Path, *args: str) -> bytes:
-    result = subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=30)
+    result = subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=30, **_NO_WINDOW)
     if result.returncode:
         raise RunError(result.stderr.decode("utf-8", errors="replace").strip())
     return result.stdout
@@ -321,7 +337,7 @@ def codex_mcp_servers(prefix: list[str], repo: Path) -> list[str]:
     servers are removed by --disable; the rest are listed here. Fails closed.
     """
     probe = subprocess.run(prefix + ["mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"],
-                           cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, **_NO_WINDOW)
     try:
         servers = json.loads(probe.stdout) if probe.returncode == 0 else None
     except ValueError:
@@ -589,7 +605,7 @@ def previous_record(path: Path, repo: Path, plan: Path, provider: str, mode: str
 
 def run(args) -> int:
     repo = Path(args.repo).resolve(strict=True)
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo, capture_output=True, timeout=30)
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo, capture_output=True, timeout=30, **_NO_WINDOW)
     if top.returncode == 0 and Path(top.stdout.decode().strip()).resolve() != repo:
         # Snapshot paths are repository-root relative, so a subfolder would be misread.
         raise RunError("--repo is inside a git repository; pass the repository root instead.")
@@ -716,7 +732,7 @@ def run(args) -> int:
             prompt += "\nHOST DISPOSITIONS / FIX REQUEST:\n" + Path(args.feedback).read_text(encoding="utf-8")
         (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8", newline="")
         prefix = cli_prefix(provider, args.cli)
-        version = subprocess.run(prefix + ["--version"], capture_output=True, timeout=30)
+        version = subprocess.run(prefix + ["--version"], capture_output=True, timeout=30, **_NO_WINDOW)
         if version.returncode or not version.stdout.strip():
             raise RunError("CLI version probe failed. Check the resolved executable before retrying.")
         record["cli_version"] = version.stdout.decode("utf-8", errors="replace").strip()
@@ -795,7 +811,7 @@ def windows_claude_env(prefix: list[str]) -> dict | None:
 
 def login_status(provider: str, prefix: list[str], env=None):
     return subprocess.run(prefix + SIGN_IN_CHECK[provider], stdin=subprocess.DEVNULL,
-                          capture_output=True, timeout=30, env=env)
+                          capture_output=True, timeout=30, env=env, **_NO_WINDOW)
 
 
 def claude_signed_out(check) -> bool:
@@ -844,7 +860,7 @@ def probe_seat(provider: str, *, windows_claude_login: bool | None = None, confi
     info.update(installed=True, executable=prefix[-1])
     try:
         version = subprocess.run(prefix + ["--version"], stdin=subprocess.DEVNULL,
-                                 capture_output=True, timeout=20)
+                                 capture_output=True, timeout=20, **_NO_WINDOW)
         text = version.stdout.decode("utf-8", errors="replace").strip()
         info["version"] = text.splitlines()[0] if version.returncode == 0 and text else None
         check = login_status(provider, prefix)

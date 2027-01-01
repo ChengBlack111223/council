@@ -526,11 +526,203 @@ class ServerTests(WatchCase):
     def test_requests_from_another_site_or_host_name_are_refused(self):
         token = {"X-Council-Token": watch.TOKEN}
         self.assertEqual(self.call("/api/rooms", headers={"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.call("/api/rooms", headers={"Host": "[::1]:5879"})[0], 200)
+        self.assertEqual(self.call("/api/rooms", headers={"Host": "::1"})[0], 200)
+        self.assertEqual(self.call("/api/rooms", headers={"Host": "[::1]"})[0], 200)
+        self.assertEqual(self.call("/api/rooms", headers={"Host": "127.0.0.1:5879"})[0], 200)
+        self.assertEqual(self.call("/api/rooms", headers={"Host": "localhost:5879"})[0], 200)
         self.assertEqual(self.call("/api/say", {"id": "task", "text": "x"},
                                    {**token, "Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.call("/api/say", {"id": "task", "text": "x"},
+                                   {**token, "Origin": "http://[::1]:5879"})[0], 200)
+        self.assertEqual(self.call("/api/say", {"id": "task", "text": "x"},
+                                   {**token, "Origin": "http://127.0.0.1:5879"})[0], 200)
+        self.assertEqual(self.call("/api/say", {"id": "task", "text": "x"},
+                                   {**token, "Origin": "http://localhost:5879"})[0], 200)
         self.assertEqual(self.call("/api/stop", {"id": "task"}, {**token, "Host": "evil.example"})[0], 403)
         status, reply = self.call("/api/stop", {"id": "task"}, token)
         self.assertEqual((status, json.loads(reply)["stopped"]), (200, 0))
+
+    def test_parse_events_claude_and_codebuddy_stream_json_and_formal_turn(self):
+        stream = [
+            {"type": "system", "subtype": "init", "session_id": "s1", "model": "deepseek-v4-pro"},
+            {"type": "assistant", "message": {"content": [
+                {"type": "thinking", "thinking": "Inspecting layout"},
+                {"type": "tool_use", "id": "u1", "name": "Read", "input": {"file_path": "C:/a/b/c/app.py"}},
+                {"type": "tool_use", "id": "u2", "name": "Bash", "input": {"command": "pytest -q"}},
+                {"type": "text", "text": "Looks clean"},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "u2", "is_error": True},
+            ]}},
+            {"type": "system", "subtype": "usage_update", "_meta": {
+                "codebuddy.ai/contextUsed": 6252,
+                "codebuddy.ai/sessionCost": {"total": {"credits": 1.08}},
+            }},
+            {"type": "result", "subtype": "success", "is_error": False, "result": "Done",
+             "modelUsage": {"deepseek-v4-pro": {"contextWindow": 1000000}}},
+        ]
+        ev_file = self.base / "events.jsonl"
+        ev_file.write_text("\n".join(json.dumps(e) for e in stream) + "\n", encoding="utf-8")
+        for seat in ("claude", "codebuddy"):
+            steps, model = watch.parse_events(ev_file, seat)
+            self.assertEqual(model, "deepseek-v4-pro")
+            kinds = [s["kind"] for s in steps]
+            self.assertEqual(kinds, ["think", "read", "cmd", "say", "usage"])
+            self.assertEqual(steps[1]["text"], "b/c/app.py")
+            self.assertEqual(steps[2]["state"], "no")
+            self.assertIn("ctx 6252", steps[4]["text"])
+            self.assertIn("1.08 credits", steps[4]["text"])
+        # formal_turn parses Claude stream-json stdout too.
+        formal = self.base / "claude-formal"
+        formal.mkdir()
+        (formal / "stdout.txt").write_text(ev_file.read_text(encoding="utf-8"), encoding="utf-8")
+        (formal / "result.json").write_text(json.dumps({"status": "completed", "response": "ok"}), encoding="utf-8")
+        _, items = watch.formal_turn(formal, "f1", {"seat": "claude", "mode": "build", "at": 10})
+        self.assertEqual([s["kind"] for s in items[1]["steps"]], ["think", "read", "cmd", "say", "usage"])
+
+    def test_crashed_dialogue_dead_or_missing_workspace_lock_not_live(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        folder = self.room("crashed", [])
+        (folder / "dialogue.json").write_text(json.dumps({
+            "room": "crashed", "workflow": "staged", "phase": "discuss", "status": "running",
+            "seats": ["gemini", "codex"], "workspace": str(self.base), "task": "Test crash",
+            "active_turn": {"seat": "gemini", "peer_turn": 1, "stage": "discuss",
+                            "channel": "group:discuss", "channel_label": "Group Discussion"},
+            "events": [],
+        }), encoding="utf-8")
+        # Missing workspace.lock -> never ghost Live
+        st_missing = watch.room_state(folder)
+        self.assertEqual(st_missing["working"], [])
+        self.assertIsNone(st_missing["dialogue"]["active_turn"])
+        self.assertEqual(watch.stop_rounds(folder), (0, ""))
+        # Dead PID workspace.lock -> never ghost Live
+        (folder / "workspace.lock").write_text(str(dead.pid), encoding="utf-8")
+        stamp_dead = watch.stamp(folder)
+        st_dead = watch.room_state(folder)
+        self.assertEqual(st_dead["working"], [])
+        self.assertIsNone(st_dead["dialogue"]["active_turn"])
+        self.assertEqual(watch.stop_rounds(folder), (0, ""))
+        # Alive PID workspace.lock -> Live and stamp changes
+        (folder / "workspace.lock").write_text(str(os.getpid()), encoding="utf-8")
+        self.assertNotEqual(watch.stamp(folder), stamp_dead)
+        st_live = watch.room_state(folder)
+        self.assertEqual(st_live["working"], ["gemini"])
+        self.assertIsNotNone(st_live["dialogue"]["active_turn"])
+
+    def test_peer_timeline_sorting_keeps_monotonic_seq_after_note_seen(self):
+        folder = self.room("seq-room", [])
+        run = make_run(self.base / "seq-run", "gemini", [
+            ("2026-01-01T10:00:00", 1, "First turn"),
+            ("2026-01-01T10:00:10", 1, "Second turn"),
+        ])
+        meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
+        meta["peer_mode"] = True
+        meta["rounds"][0]["peer_turn"] = 1
+        meta["rounds"][1]["peer_turn"] = 2
+        (run / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        (folder / "runs" / "0.txt").write_text(run.as_posix(), encoding="utf-8")
+        seen = folder / "inbox" / "seen"
+        seen.mkdir(parents=True)
+        note_path = seen / "001-note.md"
+        note_path.write_text("Steer between 1 and 2", encoding="utf-8")
+        # Deliberately skew timestamps opposite to seq order.
+        (folder / "dialogue.json").write_text(json.dumps({
+            "room": "seq-room", "workflow": "roundtable", "status": "consensus",
+            "seats": ["gemini"], "workspace": str(self.base), "task": "Keep order",
+            "events": [
+                {"seq": 1, "type": "turn", "peer_turn": 1, "seat": "gemini", "round": 1,
+                 "run_dir": str(run), "at": 900.0, "channel": "group"},
+                {"seq": 2, "type": "human_note", "source_file": "001-note.md",
+                 "text": "Steer between 1 and 2", "at": 100.0, "channel": "group"},
+                {"seq": 3, "type": "turn", "peer_turn": 2, "seat": "gemini", "round": 2,
+                 "run_dir": str(run), "at": 50.0, "channel": "group"},
+            ],
+        }), encoding="utf-8")
+        state = watch.room_state(folder)
+        types = [(i["type"], i.get("seq")) for i in state["items"]]
+        self.assertEqual(types, [("task", None), ("turn", 1), ("note", 2), ("turn", 3)])
+
+    def test_challenge_context_includes_task_in_peer_mode_only(self):
+        peer_state = {
+            "host": None,
+            "items": [
+                {"type": "task", "key": "peer-task", "text": "Fix retry backoff bug in client.py"},
+                {"type": "turn", "key": "t1", "seat": "gemini", "status": "done",
+                 "channel": "dm:step-1:gemini-codex", "answer": "Use exponential backoff.",
+                 "challenge": {"key": "t1", "speaker": "Gemini", "role": "guest", "quote": "Use exponential backoff."}},
+            ],
+        }
+        ctx = watch.challenge.context_for(peer_state, peer_state["items"][1]["challenge"])
+        self.assertEqual(ctx.get("task"), "Fix retry backoff bug in client.py")
+        non_peer = {
+            "host": "claude",
+            "items": [peer_state["items"][1]],
+        }
+        ctx_no_task = watch.challenge.context_for(non_peer, non_peer["items"][0]["challenge"])
+        self.assertNotIn("task", ctx_no_task)
+
+    def test_watch_index_html_fence_and_handoff_parser_consistency(self):
+        html = (ROOT / "skills/council/scripts/watch/index.html").read_text(encoding="utf-8")
+        start = html.index("function renderCodeBlock(")
+        end = html.index("const format = text => renderMarkdown")
+        js_chunk = html[start:end]
+        # Minimal stubs for pure JS parser checks via Node (skip if node unavailable).
+        script = (
+            "const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\n"
+            "const icon = () => '';\n"
+            "const names = {gemini:'Gemini',codex:'Codex',claude:'Claude'};\n"
+            "const seat = k => k;\n"
+            + js_chunk
+            + """
+const assert = require('assert');
+// 1. Indented and tilde council fences are NOT treated as council embeds.
+const indented = splitMarkdownSegments('  ```council-file:a.md\\nhello\\n  ```');
+assert.strictEqual(isCouncilFence(indented[0]), false);
+const tilde = splitMarkdownSegments('~~~council-handoff\\n[{"from":"gemini","to":"codex","title":"x"}]\\n~~~');
+assert.strictEqual(isCouncilFence(tilde[0]), false);
+// 2. Unclosed col-0 council fence is NOT treated as a valid council embed.
+const unclosed = splitMarkdownSegments('```council-file:a.md\\nhello');
+assert.strictEqual(isCouncilFence(unclosed[0]), false);
+// 3. Valid col-0 closed 4-backtick fence preserves ch/len/closed.
+const valid = splitMarkdownSegments('````md\\n```js\\n1\\n```\\n````');
+assert.strictEqual(valid[0].ch, '`');
+assert.strictEqual(valid[0].len, 4);
+assert.strictEqual(valid[0].closed, true);
+// 4. {steps:[...]} and {handoffs:[...]} objects fall back to plain code blocks.
+assert.ok(renderHandoffEmbed('{"steps":[{"from":"gemini","to":"codex","title":"t"}]}').includes('class="codeblock"'));
+assert.ok(renderHandoffEmbed('{"handoffs":[{"from":"gemini","to":"codex","title":"t"}]}').includes('class="codeblock"'));
+assert.ok(renderHandoffEmbed('[{"from":"gemini","to":"codex","title":"t"}]').includes('embed-handoff'));
+console.log('OK');
+"""
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_watch_app_flag_delegates_v2_without_breaking_classic_root(self):
+        # Classic GET / keeps paper body, landscape pre, token, and zero external URLs.
+        status, page = self.call("/")
+        self.assertEqual(status, 200)
+        text = page.decode("utf-8")
+        self.assertIn('<body class="paper">', text)
+        self.assertIn('<pre id="landscape" aria-hidden="true">', text)
+        self.assertIn(watch.TOKEN, text)
+        self.assertNotIn("http://", text)
+        self.assertNotIn("https://", text)
+
+        class FakeApi:
+            @staticmethod
+            def dispatch_request(method, path, query, headers, body, ctx):
+                if path == "/api/v2/health":
+                    return 200, "application/json; charset=utf-8", {"ok": True, "via": "fake"}
+                return None
+
+        with patch.object(watch, "_API_MOD", FakeApi), patch.object(watch, "_API_CTX", {}):
+            st_v2, raw_v2 = self.call("/api/v2/health")
+            self.assertEqual(st_v2, 200)
+            self.assertEqual(json.loads(raw_v2), {"ok": True, "via": "fake"})
 
 
 class AskRoomTests(unittest.TestCase):
