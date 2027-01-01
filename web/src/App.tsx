@@ -125,6 +125,7 @@ export default function App() {
   const [affectedHandoffs, setAffectedHandoffs] = useState<Array<number | HandoffStep>>([])
   const [diffRefreshKey, setDiffRefreshKey] = useState(0)
   const [changedFilesCount, setChangedFilesCount] = useState(0)
+  const [checkingBlockers, setCheckingBlockers] = useState(false)
 
   // Modals
   const [newRoomOpen, setNewRoomOpen] = useState(false)
@@ -982,6 +983,32 @@ export default function App() {
       void refreshRooms()
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : '标记已读失败')
+    }
+  }
+
+  const handleCheckBlockers = async () => {
+    if (!activeRoomId || checkingBlockers) return
+    setCheckingBlockers(true)
+    try {
+      const res = await api.checkRoomBlockers(activeRoomId)
+      await Promise.all([loadRoomDetail(activeRoomId, { silent: true }), refreshRooms()])
+      if (!res.has_active_blockers) {
+        pushToast(
+          'success',
+          res.recovered_members.length > 0
+            ? `已恢复 ${res.recovered_members.join('、')}，所有阻塞/异常已解除`
+            : '检测完成：未发现活跃阻塞或异常，已自动清除',
+        )
+      } else {
+        pushToast(
+          'info',
+          `检测到 ${res.active_issues.length} 项仍存在的异常：${res.active_issues.slice(0, 2).join('；')}`,
+        )
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : '检测阻塞/异常失败')
+    } finally {
+      setCheckingBlockers(false)
     }
   }
 
@@ -1845,6 +1872,11 @@ export default function App() {
                     <PingBar
                       messages={detail.messages}
                       lastReadSeq={detail.room.user_last_read_seq || 0}
+                      members={detail.members}
+                      worktreeConflicts={detail.worktree_conflicts}
+                      resolvedBlockerSeqs={detail.room.resolved_blocker_seqs}
+                      checkingBlockers={checkingBlockers}
+                      onCheckBlockers={handleCheckBlockers}
                       onJumpToSeq={(seq) => setJumpTarget({ seq, nonce: Date.now() })}
                     />
                   }

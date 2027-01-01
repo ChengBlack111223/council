@@ -160,15 +160,15 @@ export function ChatHeader({
       }}
     >
       {/* Top Row */}
-      <div className="h-[50px] px-4 flex items-center gap-2.5">
+      <div className="h-[56px] px-4 flex items-center gap-3">
         {!sidebarOpen && (
           <button
             type="button"
             onClick={onOpenSidebar}
             aria-label="展开侧栏"
-            className="p-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition-colors"
+            className="w-9 h-9 inline-flex items-center justify-center rounded-xl hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0 transition-colors"
           >
-            <PanelLeftOpen size={16} />
+            <PanelLeftOpen size={18} />
           </button>
         )}
 
@@ -189,7 +189,7 @@ export function ChatHeader({
                 }}
                 autoFocus
                 aria-label="编辑群聊标题"
-                className="px-2 py-0.5 rounded-md border text-[14.5px] font-semibold max-w-[260px]"
+                className="px-2 py-0.5 rounded-md border text-[15.5px] font-semibold max-w-[260px]"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-focus)' }}
               />
               <button
@@ -210,7 +210,7 @@ export function ChatHeader({
               type="button"
               onClick={() => setEditingTitle(true)}
               title="点击重命名群聊"
-              className="text-[14.5px] font-semibold tracking-tight truncate px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[var(--bg-hover)] cursor-text text-left"
+              className="text-[15.5px] font-semibold tracking-tight truncate px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[var(--bg-hover)] cursor-text text-left"
               style={{ color: 'var(--text-primary)' }}
             >
               {room.title || room.name}
@@ -223,10 +223,10 @@ export function ChatHeader({
               onClick={() => void onTogglePinRoom()}
               title="点击取消置顶"
               aria-label="取消置顶"
-              className="p-1 rounded-md shrink-0 cursor-pointer transition-opacity opacity-75 hover:opacity-100 hover:bg-[var(--bg-hover)]"
+              className="p-1.5 rounded-lg shrink-0 cursor-pointer transition-opacity opacity-75 hover:opacity-100 hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--amber)' }}
             >
-              <Pin size={12} />
+              <Pin size={14} />
             </button>
           )}
 
@@ -239,17 +239,17 @@ export function ChatHeader({
                   onClick={openInExplorer}
                   title={`${room.workspace}（点击在文件资源管理器中打开）`}
                   aria-label="打开工作目录"
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[12px] font-mono text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors max-w-[200px] min-w-0"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-mono text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors max-w-[200px] min-w-0"
                 >
-                  <FolderOpen size={12.5} className="shrink-0" />
+                  <FolderOpen size={14.5} className="shrink-0" />
                   <span className="truncate">{pathBasename(room.workspace)}</span>
                 </button>
               ) : (
                 <span
                   title={room.workspace}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[12px] font-mono text-[var(--text-muted)] max-w-[200px] min-w-0"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[13px] font-mono text-[var(--text-muted)] max-w-[200px] min-w-0"
                 >
-                  <FolderOpen size={12.5} className="shrink-0" />
+                  <FolderOpen size={14.5} className="shrink-0" />
                   <span className="truncate">{pathBasename(room.workspace)}</span>
                 </span>
               )}
@@ -260,7 +260,7 @@ export function ChatHeader({
                   disabled={initializingGit}
                   onClick={() => void handleInitGit()}
                   title="当前目录尚未初始化 Git 仓库，点击一键初始化"
-                  className="px-2 py-0.5 rounded-md text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap transition-colors"
+                  className="px-2.5 py-1 rounded-lg text-[12.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-60 shrink-0 whitespace-nowrap transition-colors"
                 >
                   {initializingGit ? '初始化中...' : '初始化 Git'}
                 </button>
@@ -268,15 +268,15 @@ export function ChatHeader({
             </div>
           ) : (
             <div className="hidden sm:inline-flex items-center gap-1 shrink-0">
-              <span className="px-1.5 py-0.5 text-[11.5px] text-[var(--text-muted)]">
+              <span className="px-1.5 py-0.5 text-[12px] text-[var(--text-muted)]">
                 历史纯聊天
               </span>
               <button
                 type="button"
                 onClick={onBindWorkspace}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
               >
-                <FolderPlus size={12} />
+                <FolderPlus size={14} />
                 <span>绑定文件夹</span>
               </button>
             </div>
@@ -285,7 +285,7 @@ export function ChatHeader({
 
         {/* Minimal monochrome 2-mode segmented switcher */}
         <div
-          className="hidden md:inline-flex items-center bg-[var(--bg-elevated)] rounded-lg p-0.5 shrink-0 gap-0.5"
+          className="hidden md:inline-flex items-center bg-[var(--bg-elevated)] rounded-xl p-1 shrink-0 gap-1"
           role="group"
           aria-label="协作模式"
         >
@@ -297,7 +297,7 @@ export function ChatHeader({
                 type="button"
                 title={opt.desc}
                 onClick={() => onChangeRoutingMode(opt.id)}
-                className="px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-all cursor-pointer whitespace-nowrap"
+                className="px-3.5 py-1.5 rounded-lg text-[13px] font-medium transition-all cursor-pointer whitespace-nowrap"
                 style={{
                   background: active ? 'var(--bg-surface)' : 'transparent',
                   color: active ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -315,16 +315,20 @@ export function ChatHeader({
           <button
             type="button"
             onClick={onStopAll}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[12px] font-medium cursor-pointer shrink-0 transition-opacity hover:opacity-90 tabular-nums"
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl text-[13px] font-medium cursor-pointer shrink-0 transition-opacity hover:opacity-90 tabular-nums"
             style={{ background: 'var(--red-soft)', color: 'var(--red)' }}
           >
-            <Square size={10.5} fill="currentColor" />
+            <Square size={12} fill="currentColor" />
             <span>停止 ({activeTurnCount})</span>
           </button>
         )}
 
         {/* Borderless ghost action buttons */}
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div
+          role="toolbar"
+          aria-label="群聊工具栏"
+          className="flex items-center gap-1 shrink-0"
+        >
           {onToggleSearch && (
             <button
               type="button"
@@ -332,13 +336,13 @@ export function ChatHeader({
               aria-label="群内搜索"
               aria-pressed={Boolean(searchOpen)}
               title="群内搜索 (Ctrl+F)"
-              className={`p-1.5 rounded-lg cursor-pointer shrink-0 transition-colors ${
+              className={`w-9 h-9 inline-flex items-center justify-center rounded-xl cursor-pointer shrink-0 transition-colors ${
                 searchOpen
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
               }`}
             >
-              <Search size={15} />
+              <Search size={18} />
             </button>
           )}
 
@@ -348,9 +352,9 @@ export function ChatHeader({
               onClick={onOpenJudge}
               aria-label="AI 裁判与共识总结"
               title="AI 裁判与共识总结"
-              className="p-1.5 rounded-lg cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
+              className="w-9 h-9 inline-flex items-center justify-center rounded-xl cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
             >
-              <Scale size={15} />
+              <Scale size={18} />
             </button>
           )}
 
@@ -360,9 +364,9 @@ export function ChatHeader({
               onClick={onOpenExport}
               aria-label="导出 Markdown 复盘"
               title="导出 Markdown 复盘"
-              className="p-1.5 rounded-lg cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
+              className="w-9 h-9 inline-flex items-center justify-center rounded-xl cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
             >
-              <Download size={15} />
+              <Download size={18} />
             </button>
           )}
 
@@ -372,9 +376,9 @@ export function ChatHeader({
             aria-label="群聊操作菜单"
             title="群聊操作（也可在聊天区域右键）"
             onClick={(e) => onOpenRoomMenu({ anchorEl: e.currentTarget })}
-            className="p-1.5 rounded-lg cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
+            className="w-9 h-9 inline-flex items-center justify-center rounded-xl cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
           >
-            <MoreHorizontal size={15} />
+            <MoreHorizontal size={18} />
           </button>
 
           <button
@@ -382,9 +386,9 @@ export function ChatHeader({
             onClick={onOpenSettings}
             aria-label="设置"
             title="设置与智能体登录"
-            className="p-1.5 rounded-lg cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
+            className="w-9 h-9 inline-flex items-center justify-center rounded-xl cursor-pointer hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0 transition-colors"
           >
-            <Settings size={15} />
+            <Settings size={18} />
           </button>
 
           <button
@@ -392,14 +396,14 @@ export function ChatHeader({
             onClick={onToggleDrawer}
             aria-label={drawerOpen ? '收起右侧抽屉' : '打开右侧抽屉'}
             title="群成员 / Diff / 文件 / 快照"
-            className={`inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[12px] font-medium cursor-pointer shrink-0 transition-colors ${
+            className={`inline-flex items-center gap-2 h-9 px-3 rounded-xl text-[13px] font-medium cursor-pointer shrink-0 transition-colors ${
               drawerOpen
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
             }`}
           >
-            <PanelRight size={15} />
-            <span className="font-mono text-[11px] tabular-nums">{badgeCount}</span>
+            <PanelRight size={18} />
+            <span className="font-mono text-[12.5px] tabular-nums">{badgeCount}</span>
           </button>
         </div>
       </div>

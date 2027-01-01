@@ -57,6 +57,7 @@ CURATED_CANDIDATES: dict[str, list[tuple[str, str]]] = {
     "codebuddy": [("lobehub", "codebuddy-color.svg"), ("lobehub", "tencent-color.svg")],
     "opencode": [("modelsdev", "opencode"), ("lobehub", "opencode.svg")],
     "stepfun": [("lobehub", "stepfun-color.svg"), ("lobehub", "stepfun.svg")],
+    "longcat": [("lobehub", "longcat-color.svg"), ("lobehub", "longcat.svg"), ("modelsdev", "longcat")],
     "meta": [("lobehub", "meta-color.svg"), ("lobehub", "meta.svg")],
     "mistral": [("lobehub", "mistral-color.svg"), ("lobehub", "mistral.svg")],
     "cohere": [("lobehub", "cohere-color.svg"), ("lobehub", "cohere.svg")],

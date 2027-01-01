@@ -88,7 +88,9 @@ class TestProvidersAndCodeBuddy(CouncilHomeTestCase):
         reg = providers.ProviderRegistry(store_path=self.home / "providers.json")
 
         # Built-ins include codebuddy, gemini, codex, claude; claude default_hidden=True.
-        with mock.patch("shutil.which", return_value=None):
+        with mock.patch("shutil.which", return_value=None), \
+                mock.patch.object(providers, "_codex_desktop_paths", return_value=[]), \
+                mock.patch.object(providers, "_opencode_desktop_paths", return_value=[]):
             provs = {p["id"]: p for p in reg.list_providers(refresh=True)}
         self.assertIn("codebuddy", provs)
         self.assertIn("gemini", provs)

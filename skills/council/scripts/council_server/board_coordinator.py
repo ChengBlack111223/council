@@ -335,6 +335,24 @@ class BoardCoordinator:
                                 m["cooldown_until"] = None
                                 m["consecutive_failures"] = 0
                                 m["last_error_kind"] = None
+                                resolved_seqs = {
+                                    int(x)
+                                    for x in (room.get("resolved_blocker_seqs") or [])
+                                    if isinstance(x, int) and not isinstance(x, bool) and x > 0
+                                }
+                                for prev_msg in messages:
+                                    if not isinstance(prev_msg, dict):
+                                        continue
+                                    p_seq = prev_msg.get("seq")
+                                    if (
+                                        isinstance(p_seq, int)
+                                        and not isinstance(p_seq, bool)
+                                        and p_seq > 0
+                                        and str(prev_msg.get("signal") or "").strip().lower() == "health"
+                                        and prev_msg.get("member_id") == mid
+                                    ):
+                                        resolved_seqs.add(int(p_seq))
+                                room["resolved_blocker_seqs"] = sorted(resolved_seqs)
                                 handle = str(m.get("handle") or m.get("name") or mid)
                                 rec_msg = self._engine._append_message(
                                     room,
@@ -347,6 +365,7 @@ class BoardCoordinator:
                                     member_name=m.get("name") or handle,
                                     text=f"@{handle} 冷却结束，已自动恢复在线。",
                                 )
+                                rec_msg["health_resolved"] = True
                                 recovery_messages.append(rec_msg)
                                 recovery_statuses.append({
                                     "member_id": mid,

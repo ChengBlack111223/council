@@ -352,6 +352,7 @@ export function inferModelIconSlug(
     if (/(?:^|\/)hy\d/.test(m) || m.includes('hunyuan')) return 'hunyuan'
     if (m.includes('doubao')) return 'doubao'
     if (m.includes('mimo')) return 'xiaomi'
+    if (m.includes('longcat')) return 'longcat'
   }
 
   if (company !== 'other') {
@@ -514,7 +515,16 @@ export interface ModelCatalogItem {
   available: boolean
 }
 
-export type EffortTierId = 'default' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export type EffortTierId =
+  | 'default'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra'
+  | 'persistent'
 
 export const EFFORT_ORDER: EffortTierId[] = [
   'default',
@@ -524,6 +534,8 @@ export const EFFORT_ORDER: EffortTierId[] = [
   'high',
   'xhigh',
   'max',
+  'ultra',
+  'persistent',
 ]
 
 export const EFFORT_META: Record<EffortTierId, { label: string; hint: string }> = {
@@ -534,6 +546,8 @@ export const EFFORT_META: Record<EffortTierId, { label: string; hint: string }> 
   high: { label: 'High', hint: '高' },
   xhigh: { label: 'XHigh', hint: '极高' },
   max: { label: 'Max', hint: '最高' },
+  ultra: { label: 'Ultra', hint: '超强' },
+  persistent: { label: 'Persistent', hint: '持续深度' },
 }
 
 const EFFORT_SUFFIX_RE = /^(.+?)-(minimal|low|medium|high|xhigh|max)$/i
@@ -541,9 +555,57 @@ const EFFORT_LABEL_RE = /^(.+?)\s*\((Minimal|Low|Medium|High|XHigh|Max)\)\s*$/i
 const DEFAULT_PREFERRED_TIERS: EffortTierId[] = ['high', 'medium', 'xhigh', 'low', 'max', 'minimal', 'default']
 const FLAG_EFFORT_DRIVERS: Record<string, EffortTierId[]> = {
   codebuddy: ['default', 'low', 'medium', 'high', 'xhigh'],
-  codex: ['default', 'low', 'medium', 'high', 'xhigh'],
+  codex: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
   claude: ['default', 'low', 'medium', 'high'],
-  opencode: ['default', 'low', 'medium', 'high', 'max'],
+  opencode: ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+}
+
+const OPENCODE_CHANNEL_LABELS: Record<string, string> = {
+  'opencode-go': 'OpenCode Go',
+  opencode: 'OpenCode API',
+  google: 'Google',
+  deepseek: 'DeepSeek',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+}
+
+const OPENCODE_TAG_RE = /\s+\((?:Go|Free|OpenCode|Google|DeepSeek|Anthropic|OpenAI|[^)]+)\)$/i
+
+function parseOpenCodeChannelMeta(
+  driverId: string,
+  modelId: string,
+  displayName: string,
+): { channelLabel?: string; isFree?: boolean; cleanDisplayName: string } {
+  if (driverId !== 'opencode') {
+    return { cleanDisplayName: displayName }
+  }
+  const trimmed = (modelId || '').trim()
+  const slashIdx = trimmed.indexOf('/')
+  let channelLabel: string | undefined
+  if (slashIdx > 0) {
+    const ns = trimmed.slice(0, slashIdx).toLowerCase()
+    channelLabel = OPENCODE_CHANNEL_LABELS[ns] || ns[0].toUpperCase() + ns.slice(1)
+  }
+  const lastSlash = trimmed.lastIndexOf('/')
+  const bareLower = (lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed).toLowerCase()
+  const isFree = bareLower.endsWith('-free') || /\(Free\)$/i.test(displayName)
+  const stripped = displayName.replace(OPENCODE_TAG_RE, '').trim()
+  return {
+    ...(channelLabel ? { channelLabel } : {}),
+    isFree,
+    cleanDisplayName: stripped || displayName,
+  }
+}
+
+function getEffortMeta(tier: string): { label: string; hint?: string } {
+  const known = EFFORT_META[tier as EffortTierId]
+  if (known) return known
+  const label = tier
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(' ')
+  return { label: label || tier }
 }
 
 export interface ModelEffortOption {
@@ -564,6 +626,9 @@ export interface ModelGroupItem {
   company: ProviderCompanyId
   iconSlug: string | null
   baseDisplayName: string
+  channelLabel?: string
+  isFree?: boolean
+  cleanDisplayName?: string
   defaultOption: ModelEffortOption
   efforts: ModelEffortOption[]
   searchableModelIds: string[]
@@ -594,10 +659,11 @@ export function formatModelWithEffort(
 }
 
 function parseEffortFromModel(
+  driverId: string,
   modelId: string,
   displayName: string,
 ): { baseKey: string; baseName: string; tier: EffortTierId } | null {
-  const idMatch = modelId.match(EFFORT_SUFFIX_RE)
+  const idMatch = driverId === 'gemini' ? modelId.match(EFFORT_SUFFIX_RE) : null
   const labelMatch = displayName.match(EFFORT_LABEL_RE)
   if (!idMatch && !labelMatch) return null
   const rawTier = ((labelMatch && labelMatch[2]) || (idMatch && idMatch[2]) || '').toLowerCase() as EffortTierId
@@ -612,14 +678,17 @@ function parseEffortFromModel(
 
 export function buildModelCatalog(
   providers: ProviderSpec[],
-  opts?: { restrictDriverId?: string },
+  opts?: { restrictDriverId?: string; includeDisabled?: boolean },
 ): ModelCatalogItem[] {
   const restrict = opts?.restrictDriverId?.trim() || ''
+  const includeDisabled = Boolean(opts?.includeDisabled)
   const items: ModelCatalogItem[] = []
 
   for (const p of providers) {
     if (restrict && p.id !== restrict) continue
-    if (!isProviderUsable(p)) continue
+    const hasModels =
+      Array.isArray(p.models) && p.models.some((m) => typeof m === 'string' && m.trim().length > 0)
+    if (includeDisabled ? !hasModels : !isProviderUsable(p)) continue
 
     const providerName = p.name || p.id
 
@@ -654,10 +723,15 @@ export function buildModelCatalog(
 
 export function buildModelGroups(
   providers: ProviderSpec[],
-  opts?: { restrictDriverId?: string },
+  opts?: { restrictDriverId?: string; includeDisabled?: boolean },
 ): ModelGroupItem[] {
   const flatItems = buildModelCatalog(providers, opts)
   const groups: ModelGroupItem[] = []
+
+  const providerById = new Map<string, ProviderSpec>()
+  for (const p of providers) {
+    providerById.set(p.id, p)
+  }
 
   // Group flat items per provider to detect effort-suffixed sibling sets without cross-provider collisions.
   const byDriver = new Map<string, ModelCatalogItem[]>()
@@ -668,9 +742,10 @@ export function buildModelGroups(
   }
 
   for (const [driverId, items] of byDriver) {
+    const prov = providerById.get(driverId)
     const parsedList = items.map((item) => ({
       item,
-      parsed: item.modelId ? parseEffortFromModel(item.modelId, item.displayName) : null,
+      parsed: item.modelId ? parseEffortFromModel(driverId, item.modelId, item.displayName) : null,
     }))
 
     const siblingBuckets = new Map<string, typeof parsedList>()
@@ -720,6 +795,11 @@ export function buildModelGroups(
             }
           }
 
+          const channelMeta = parseOpenCodeChannelMeta(
+            driverId,
+            ordered[0].item.modelId,
+            parsed.baseName,
+          )
           groups.push({
             groupKey: makeModelKey(driverId, parsed.baseKey),
             driverId,
@@ -727,6 +807,7 @@ export function buildModelGroups(
             company: item.company,
             iconSlug: ordered[0].item.iconSlug,
             baseDisplayName: parsed.baseName,
+            ...channelMeta,
             defaultOption: defaultOpt,
             efforts,
             searchableModelIds: ordered.map((b) => b.item.modelId),
@@ -736,8 +817,55 @@ export function buildModelGroups(
         }
       }
 
-      // Standalone model (or singleton with an effort-like name): optionally attach --effort flag tiers.
-      if (flagTiers && item.modelId) {
+      const channelMeta = parseOpenCodeChannelMeta(driverId, item.modelId, item.displayName)
+      const explicitRawTiers = item.modelId ? prov?.model_efforts?.[item.modelId] : undefined
+      const normalizedExplicitTiers: string[] = []
+      if (Array.isArray(explicitRawTiers) && explicitRawTiers.length > 0) {
+        const seenTiers = new Set<string>()
+        for (const raw of explicitRawTiers) {
+          if (typeof raw !== 'string') continue
+          const t = raw.trim().toLowerCase()
+          if (!t || seenTiers.has(t)) continue
+          seenTiers.add(t)
+          normalizedExplicitTiers.push(t)
+        }
+        if (normalizedExplicitTiers.length > 0 && !seenTiers.has('default')) {
+          normalizedExplicitTiers.unshift('default')
+        }
+      }
+
+      // Standalone model (or singleton with an effort-like name): prefer per-model effort tiers, then driver defaults.
+      if (normalizedExplicitTiers.length > 0 && item.modelId) {
+        const efforts: ModelEffortOption[] = normalizedExplicitTiers.map((tier) => {
+          const meta = getEffortMeta(tier)
+          const effValue = tier === 'default' ? '' : tier
+          return {
+            key: makeSelectionKey(driverId, item.modelId, effValue),
+            driverId,
+            modelId: item.modelId,
+            effort: effValue,
+            tier: tier as EffortTierId,
+            label: meta.label,
+            hint: meta.hint,
+            fullDisplayName: effValue ? `${item.displayName} (${meta.label})` : item.displayName,
+          }
+        })
+        const rawDefault = prov?.model_default_efforts?.[item.modelId]?.trim().toLowerCase() || ''
+        const defaultOpt = (rawDefault && efforts.find((o) => o.tier === rawDefault)) || efforts[0]
+        groups.push({
+          groupKey: makeModelKey(driverId, item.modelId),
+          driverId,
+          providerName: item.providerName,
+          company: item.company,
+          iconSlug: item.iconSlug,
+          baseDisplayName: item.displayName,
+          ...channelMeta,
+          defaultOption: defaultOpt,
+          efforts,
+          searchableModelIds: [item.modelId],
+          available: item.available,
+        })
+      } else if (flagTiers && item.modelId) {
         const efforts: ModelEffortOption[] = flagTiers.map((tier) => {
           const meta = EFFORT_META[tier]
           const effValue = tier === 'default' ? '' : tier
@@ -759,6 +887,7 @@ export function buildModelGroups(
           company: item.company,
           iconSlug: item.iconSlug,
           baseDisplayName: item.displayName,
+          ...channelMeta,
           defaultOption: efforts[0],
           efforts,
           searchableModelIds: [item.modelId],
@@ -781,6 +910,7 @@ export function buildModelGroups(
           company: item.company,
           iconSlug: item.iconSlug,
           baseDisplayName: item.displayName,
+          ...channelMeta,
           defaultOption: opt,
           efforts: [],
           searchableModelIds: item.modelId ? [item.modelId] : [],
@@ -791,6 +921,18 @@ export function buildModelGroups(
   }
 
   return groups
+}
+
+export function countUniqueProviderModels(p: ProviderSpec): number {
+  const count = buildModelGroups([p], { includeDisabled: true }).length
+  if (count > 0) return count
+  const seen = new Set<string>()
+  for (const m of p.models || []) {
+    if (typeof m !== 'string') continue
+    const trimmed = m.trim()
+    if (trimmed) seen.add(trimmed)
+  }
+  return seen.size
 }
 
 export function isGroupStarred(group: ModelGroupItem, starred: Set<string>): boolean {
@@ -832,4 +974,81 @@ export function toggleStarredModelKey(keys: Set<string>, key: string): Set<strin
   }
   saveStarredModelKeys(next)
   return next
+}
+
+export const RECENT_MODELS_STORAGE_KEY = 'council.recentModels.v1'
+const MAX_RECENT_MODELS_PER_DRIVER = 4
+
+export interface RecentProviderModelEntry {
+  model: string
+  effort?: string
+}
+
+function readAllRecentModels(): Record<string, RecentProviderModelEntry[]> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {}
+    const raw = window.localStorage.getItem(RECENT_MODELS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, RecentProviderModelEntry[]> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(v)) continue
+      const entries: RecentProviderModelEntry[] = []
+      for (const item of v) {
+        if (!item || typeof item !== 'object') continue
+        const model =
+          typeof (item as { model?: unknown }).model === 'string'
+            ? (item as { model: string }).model.trim()
+            : ''
+        if (!model) continue
+        const rawEffort = (item as { effort?: unknown }).effort
+        const effort =
+          typeof rawEffort === 'string' && rawEffort.trim() ? rawEffort.trim() : undefined
+        entries.push(effort ? { model, effort } : { model })
+      }
+      out[k] = entries
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function loadRecentProviderModels(driverId: string): RecentProviderModelEntry[] {
+  if (!driverId) return []
+  try {
+    const all = readAllRecentModels()
+    return all[driverId] || []
+  } catch {
+    return []
+  }
+}
+
+export function recordRecentProviderModel(
+  driverId: string,
+  entry: RecentProviderModelEntry,
+): RecentProviderModelEntry[] {
+  const model = (entry?.model || '').trim()
+  if (!driverId || !model) return loadRecentProviderModels(driverId)
+  const rawEffort = (entry?.effort || '').trim()
+  const normalized: RecentProviderModelEntry = rawEffort ? { model, effort: rawEffort } : { model }
+  const dedupeKey = (e: RecentProviderModelEntry) =>
+    `${e.model}::${(e.effort || '').trim().toLowerCase()}`
+  const targetKey = dedupeKey(normalized)
+  try {
+    const all = readAllRecentModels()
+    const existing = all[driverId] || []
+    const next = [normalized, ...existing.filter((e) => dedupeKey(e) !== targetKey)].slice(
+      0,
+      MAX_RECENT_MODELS_PER_DRIVER,
+    )
+    all[driverId] = next
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(RECENT_MODELS_STORAGE_KEY, JSON.stringify(all))
+    }
+    return next
+  } catch {
+    return [normalized]
+  }
 }

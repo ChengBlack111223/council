@@ -139,7 +139,7 @@ interface HoveredFlyoutState {
   panelRect: DOMRect
 }
 
-const FLYOUT_WIDTH = 168
+const FLYOUT_WIDTH = 188
 const FLYOUT_CLOSE_DELAY_MS = 140
 
 function getViewportScale(): number {
@@ -859,7 +859,7 @@ export function ModelPickerPanel(props: ModelPickerPanelProps) {
                                 color: hasSelected ? 'var(--accent)' : 'var(--text-primary)',
                               }}
                             >
-                              {group.baseDisplayName}
+                              {group.cleanDisplayName || group.baseDisplayName}
                             </span>
 
                             {effortBadge && (

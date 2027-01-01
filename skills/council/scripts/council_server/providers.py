@@ -358,6 +358,21 @@ def _resolve_opencode_candidates() -> list[Path]:
     return unique
 
 
+def _codex_desktop_paths() -> list[Path]:
+    """Return known platform locations for Codex Desktop and standalone CLI binaries."""
+    paths: list[Path] = []
+    if WINDOWS:
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            paths.append(Path(local_app_data) / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe")
+    elif sys.platform == "darwin":
+        paths.append(Path("/Applications/Codex.app/Contents/Resources/codex"))
+    paths.append(
+        Path.home() / ".codex" / "packages" / "standalone" / "current" / "bin" / ("codex.exe" if WINDOWS else "codex")
+    )
+    return paths
+
+
 def resolve_cli_prefix(provider_id: str, override: str | None = None) -> list[str]:
     """Resolve a CLI executable into an argv prefix, bypassing Windows cmd.exe shims."""
     exe_map = {
@@ -390,6 +405,13 @@ def resolve_cli_prefix(provider_id: str, override: str | None = None) -> list[st
     else:
         name = exe_map.get(provider_id, provider_id)
         found = shutil.which(name)
+        if not found and provider_id == "codex":
+            for cand in _codex_desktop_paths():
+                try:
+                    if cand.is_file():
+                        return [str(cand)]
+                except OSError:
+                    continue
         if not found:
             raise ProviderError(f"{name} is not on PATH.")
         raw_exe = found
@@ -1077,6 +1099,48 @@ def _parse_codex_models(result: dict[str, Any]) -> tuple[list[str], dict[str, st
     return ids, labels
 
 
+def _parse_codex_model_efforts(result: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Parse Codex `model/list` RPC result into per-model supported and default reasoning efforts."""
+    if not isinstance(result, dict):
+        return {}, {}
+    items = result.get("data")
+    if not isinstance(items, list):
+        items = result.get("models")
+    if not isinstance(items, list):
+        return {}, {}
+    efforts_map: dict[str, list[str]] = {}
+    defaults_map: dict[str, str] = {}
+    for entry in items:
+        if not isinstance(entry, dict) or entry.get("hidden") is True:
+            continue
+        raw_id = entry.get("id") or entry.get("model")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        model_id = raw_id.strip()
+        raw_efforts = entry.get("supportedReasoningEfforts")
+        if isinstance(raw_efforts, list):
+            efforts: list[str] = []
+            seen: set[str] = set()
+            for item in raw_efforts:
+                if not isinstance(item, dict):
+                    continue
+                val = item.get("reasoningEffort")
+                if not isinstance(val, str) or not val.strip():
+                    val = item.get("effort")
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                norm = val.strip().lower()
+                if norm not in seen:
+                    seen.add(norm)
+                    efforts.append(norm)
+            if efforts:
+                efforts_map[model_id] = efforts
+        raw_default = entry.get("defaultReasoningEffort")
+        if isinstance(raw_default, str) and raw_default.strip():
+            defaults_map[model_id] = raw_default.strip().lower()
+    return efforts_map, defaults_map
+
+
 def _parse_codex_rate_limits(result: dict[str, Any]) -> dict[str, Any]:
     """Parse Codex `account/rateLimits/read` RPC result into normalized quota payload."""
     if not isinstance(result, dict) or not isinstance(result.get("rateLimits"), dict):
@@ -1563,12 +1627,25 @@ def _codex_rpc(
 
 def _discover_codex_models(prefix: list[str]) -> dict[str, Any]:
     """Discover Codex models via `model/list` RPC."""
-    empty: dict[str, Any] = {"models": [], "model_labels": {}, "configured_model": None}
+    empty: dict[str, Any] = {
+        "models": [],
+        "model_labels": {},
+        "model_efforts": {},
+        "model_default_efforts": {},
+        "configured_model": None,
+    }
     resp = _codex_rpc(prefix, "model/list")
     if not isinstance(resp, dict) or not isinstance(resp.get("result"), dict):
         return empty
     ids, labels = _parse_codex_models(resp["result"])
-    return {"models": ids, "model_labels": labels, "configured_model": None}
+    efforts_map, defaults_map = _parse_codex_model_efforts(resp["result"])
+    return {
+        "models": ids,
+        "model_labels": labels,
+        "model_efforts": efforts_map,
+        "model_default_efforts": defaults_map,
+        "configured_model": None,
+    }
 
 
 def _discover_claude_models(prefix: list[str]) -> dict[str, Any]:
@@ -1699,6 +1776,7 @@ def _builtin_definitions() -> list[dict[str, Any]]:
             "default_hidden": False,
             "enabled": True,
             "default_model": "deepseek-v4-pro",
+            "default_effort": "",
             "models": [],
             "capabilities": {
                 "streaming": True,
@@ -1718,6 +1796,7 @@ def _builtin_definitions() -> list[dict[str, Any]]:
             "default_hidden": False,
             "enabled": True,
             "default_model": "",
+            "default_effort": "",
             "models": [],
             "capabilities": {
                 "streaming": True,
@@ -1737,6 +1816,7 @@ def _builtin_definitions() -> list[dict[str, Any]]:
             "default_hidden": False,
             "enabled": True,
             "default_model": "",
+            "default_effort": "",
             "models": [],
             "capabilities": {
                 "streaming": True,
@@ -1756,6 +1836,7 @@ def _builtin_definitions() -> list[dict[str, Any]]:
             "default_hidden": False,
             "enabled": True,
             "default_model": "",
+            "default_effort": "",
             "models": [],
             "capabilities": {
                 "streaming": True,
@@ -1775,6 +1856,7 @@ def _builtin_definitions() -> list[dict[str, Any]]:
             "default_hidden": True,
             "enabled": False,
             "default_model": "",
+            "default_effort": "",
             "models": [],
             "capabilities": {
                 "streaming": True,
@@ -1854,6 +1936,8 @@ class ProviderRegistry:
             "cli_path": None,
             "models": [],
             "model_labels": {},
+            "model_efforts": {},
+            "model_default_efforts": {},
             "configured_model": None,
             "auth_method": None,
             "account_label": None,
@@ -1955,6 +2039,8 @@ class ProviderRegistry:
                 disc = _discover_codex_models(prefix)
                 result["models"] = list(disc.get("models") or [])
                 result["model_labels"] = dict(disc.get("model_labels") or {})
+                result["model_efforts"] = dict(disc.get("model_efforts") or {})
+                result["model_default_efforts"] = dict(disc.get("model_default_efforts") or {})
                 result["configured_model"] = disc.get("configured_model")
             elif provider_id == "claude":
                 disc = _discover_claude_models(prefix)
@@ -1999,9 +2085,12 @@ class ProviderRegistry:
                 "signed_in": bool(probe["signed_in"]) if probe["signed_in"] is not None else False,
                 "status_text": probe["status_text"],
                 "default_model": default_model,
+                "default_effort": str(raw.get("default_effort") or "").strip().lower(),
                 "models": discovered_models,
                 "models_scanned": bool(is_ready and len(discovered_models) > 0),
                 "model_labels": dict(probe.get("model_labels") or {}) if is_ready else {},
+                "model_efforts": dict(probe.get("model_efforts") or {}) if is_ready else {},
+                "model_default_efforts": dict(probe.get("model_default_efforts") or {}) if is_ready else {},
                 "auth_method": probe.get("auth_method"),
                 "account_label": probe.get("account_label"),
                 "quota": self._get_cached_quota(raw["id"]),
@@ -2023,6 +2112,7 @@ class ProviderRegistry:
                 "signed_in": installed,
                 "status_text": "Ready" if installed else "CLI not found",
                 "default_model": raw.get("default_model") or "",
+                "default_effort": str(raw.get("default_effort") or "").strip().lower(),
                 "models": list(raw.get("models") or []),
                 "capabilities": dict(raw.get("capabilities") or {
                     "streaming": True,
@@ -2055,6 +2145,7 @@ class ProviderRegistry:
             "signed_in": ready and (api_key_set or _is_loopback_url(base_url)),
             "status_text": "Configured" if ready else "Missing base_url",
             "default_model": raw.get("default_model") or "",
+            "default_effort": str(raw.get("default_effort") or "").strip().lower(),
             "models": list(raw.get("models") or []),
             "capabilities": dict(raw.get("capabilities") or {
                 "streaming": True,
@@ -2086,6 +2177,8 @@ class ProviderRegistry:
                 merged["enabled"] = bool(ov["enabled"])
             if "default_model" in ov:
                 merged["default_model"] = str(ov["default_model"] or "")
+            if "default_effort" in ov:
+                merged["default_effort"] = str(ov["default_effort"] or "").strip().lower()
             if isinstance(ov.get("models"), list):
                 merged["models"] = [str(m) for m in ov["models"] if str(m).strip()]
             merged_builtins.append(merged)
@@ -2132,6 +2225,8 @@ class ProviderRegistry:
                     merged["enabled"] = bool(ov["enabled"])
                 if "default_model" in ov:
                     merged["default_model"] = str(ov["default_model"] or "")
+                if "default_effort" in ov:
+                    merged["default_effort"] = str(ov["default_effort"] or "").strip().lower()
                 return merged
         for raw in store.get("custom") or []:
             if isinstance(raw, dict) and raw.get("id") == provider_id:
@@ -2158,6 +2253,7 @@ class ProviderRegistry:
         raw_cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
         models = _normalize_models(payload.get("models"))
         default_model = str(payload.get("default_model") or (models[0] if models else "")).strip()
+        default_effort = str(payload.get("default_effort") or "").strip().lower()
 
         if kind in ("openai_api", "anthropic_api"):
             base_url = _validate_base_url(raw_cfg.get("base_url") or payload.get("base_url"))
@@ -2196,6 +2292,7 @@ class ProviderRegistry:
             "builtin": False,
             "enabled": bool(payload.get("enabled", True)),
             "default_model": default_model,
+            "default_effort": default_effort,
             "models": models,
             "config": cfg,
         }
@@ -2219,12 +2316,14 @@ class ProviderRegistry:
                     ov["enabled"] = bool(payload["enabled"])
                 if "default_model" in payload:
                     ov["default_model"] = str(payload["default_model"] or "").strip()
+                if "default_effort" in payload:
+                    ov["default_effort"] = str(payload["default_effort"] or "").strip().lower()
                 if "models" in payload:
                     ov["models"] = _normalize_models(payload["models"])
                 store.setdefault("builtin_overrides", {})[provider_id] = ov
                 self._save_store(store)
                 merged = dict(builtin_ids[provider_id])
-                merged.update({k: v for k, v in ov.items() if k in ("enabled", "default_model", "models")})
+                merged.update({k: v for k, v in ov.items() if k in ("enabled", "default_model", "default_effort", "models")})
                 to_view = merged
             else:
                 target = next((p for p in store.get("custom") or [] if isinstance(p, dict) and p.get("id") == provider_id), None)
@@ -2238,6 +2337,8 @@ class ProviderRegistry:
                     target["models"] = _normalize_models(payload["models"])
                 if "default_model" in payload:
                     target["default_model"] = str(payload["default_model"] or "").strip()
+                if "default_effort" in payload:
+                    target["default_effort"] = str(payload["default_effort"] or "").strip().lower()
                 raw_cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
                 cfg = dict(target.get("config") or {})
                 if target["kind"] in ("openai_api", "anthropic_api"):

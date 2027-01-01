@@ -394,6 +394,11 @@ def dispatch_request(
                 raise EngineError("last_read_seq must be an integer.", 400) from exc
             return _json_response(200, server_ctx.engine.mark_room_read(rid, last_read_seq))
 
+        m = re.fullmatch(r"/api/v2/rooms/([^/]+)/check-blockers", clean_path)
+        if method_u == "POST" and m:
+            rid = unquote(m.group(1))
+            return _json_response(200, server_ctx.engine.check_room_blockers(rid))
+
         m = re.fullmatch(r"/api/v2/rooms/([^/]+)/attachments", clean_path)
         if method_u == "POST" and m:
             rid = unquote(m.group(1))

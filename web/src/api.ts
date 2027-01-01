@@ -4,6 +4,7 @@ import type {
   BoardQuestion,
   ChallengeDispatchResponse,
   ChatMessage,
+  CheckBlockersResult,
   CheckpointItem,
   DiffResponse,
   FilesResponse,
@@ -367,6 +368,11 @@ export const api = {
     request<{ user_last_read_seq: number }>(
       `/api/v2/rooms/${encodeURIComponent(roomId)}/read`,
       { method: 'POST', body: { last_read_seq: seq } },
+    ),
+  checkRoomBlockers: (roomId: string) =>
+    request<CheckBlockersResult>(
+      `/api/v2/rooms/${encodeURIComponent(roomId)}/check-blockers`,
+      { method: 'POST', body: {} },
     ),
   getMemberLogs: (roomId: string, memberId: string, limit = 50) =>
     request<{ member_id: string; logs: MemberLogEntry[] }>(

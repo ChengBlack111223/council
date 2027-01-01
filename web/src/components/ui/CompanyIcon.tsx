@@ -58,14 +58,22 @@ interface CompanyIconProps {
   iconSlug?: string | null
   size?: number
   className?: string
+  monochrome?: boolean
 }
 
-export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: CompanyIconProps) {
+export function CompanyIcon({
+  company,
+  iconSlug,
+  size = 18,
+  className = '',
+  monochrome = false,
+}: CompanyIconProps) {
   const uid = useId().replace(/:/g, '')
   const theme = useResolvedTheme()
   const epoch = useIconEpoch()
   const [, setFailedUrl] = useState<string | null>(null)
   const baseClass = `shrink-0 inline-block ${className}`.trim()
+  const monoStyle = monochrome ? { filter: 'grayscale(1) contrast(1.1)', opacity: 0.88 } : undefined
 
   const targetSlug = iconSlug !== undefined ? iconSlug : inferCompanyIconSlug(company)
   const url =
@@ -83,7 +91,11 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
         draggable={false}
         loading="lazy"
         className={`${baseClass} object-contain select-none`}
-        style={{ width: size, height: size }}
+        style={
+          monochrome
+            ? { width: size, height: size, filter: 'grayscale(1) contrast(1.08)', opacity: 0.88 }
+            : { width: size, height: size }
+        }
         onError={() => {
           failedUrls.add(url)
           setFailedUrl(url)
@@ -100,6 +112,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
         viewBox="0 0 24 24"
         fill="none"
         className={baseClass}
+        style={monoStyle}
         aria-hidden="true"
       >
         <rect x="4" y="4" width="16" height="16" rx="2.5" stroke="currentColor" strokeWidth="2.4" />
@@ -114,8 +127,9 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
         <Star
           size={size}
           className={baseClass}
-          fill="#f59e0b"
-          stroke="#f59e0b"
+          fill={monochrome ? 'currentColor' : '#f59e0b'}
+          stroke={monochrome ? 'currentColor' : '#f59e0b'}
+          style={monoStyle}
           aria-hidden="true"
         />
       )
@@ -128,6 +142,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <path
@@ -150,6 +165,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <path
@@ -213,6 +229,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <path
@@ -242,6 +259,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <path d="M5 19.5 16.9 4.5h2.7L7.7 19.5H5Z" fill="currentColor" />
@@ -258,6 +276,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <path
@@ -285,6 +304,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <defs>
@@ -313,6 +333,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="currentColor" fillOpacity="0.1" />
@@ -332,6 +353,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <path
@@ -365,6 +387,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <rect x="3" y="9.5" width="2.6" height="5" rx="1.3" fill="#e11d48" />
@@ -383,6 +406,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <rect x="2" y="2" width="20" height="20" rx="5.5" fill="#f97316" />
@@ -401,6 +425,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <circle cx="12" cy="12" r="8.2" stroke="#0284c7" strokeWidth="2.4" />
@@ -422,6 +447,7 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
           viewBox="0 0 24 24"
           fill="none"
           className={baseClass}
+          style={monoStyle}
           aria-hidden="true"
         >
           <rect x="3.5" y="14.5" width="5" height="5" rx="1.4" fill="#4f46e5" opacity="0.65" />
@@ -436,7 +462,11 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
         <Cpu
           size={size}
           className={baseClass}
-          style={{ color: 'var(--text-muted)' }}
+          style={
+            monochrome
+              ? { color: 'var(--text-muted)', ...monoStyle }
+              : { color: 'var(--text-muted)' }
+          }
           aria-hidden="true"
         />
       )

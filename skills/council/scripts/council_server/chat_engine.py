@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import board_protocol
 from .board_coordinator import BoardCoordinator
@@ -150,6 +150,46 @@ def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(lo, min(hi, n))
+
+
+def mark_blockers_resolved(
+    room: dict[str, Any],
+    *,
+    member_id: str | None = None,
+    seqs: Iterable[int] | None = None,
+    up_to_seq: int | None = None,
+    include_signal_types: tuple[str, ...] = ("health", "blocker"),
+) -> list[int]:
+    """Persist resolved health/blocker message seqs on room['resolved_blocker_seqs']."""
+    existing: set[int] = {
+        int(x)
+        for x in (room.get("resolved_blocker_seqs") or [])
+        if isinstance(x, int) and not isinstance(x, bool) and x > 0
+    }
+    before = set(existing)
+    if seqs is not None:
+        for x in seqs:
+            if isinstance(x, int) and not isinstance(x, bool) and x > 0:
+                existing.add(int(x))
+    if member_id is not None or (seqs is None and up_to_seq is not None):
+        sig_set = {str(s or "").strip().lower() for s in include_signal_types if s}
+        for msg in room.get("messages") or []:
+            if not isinstance(msg, dict):
+                continue
+            seq = msg.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+                continue
+            sig = str(msg.get("signal") or "").strip().lower()
+            if sig not in sig_set:
+                continue
+            if up_to_seq is not None and seq > up_to_seq:
+                continue
+            if member_id is not None and msg.get("member_id") != member_id:
+                continue
+            existing.add(int(seq))
+    merged = sorted(existing)
+    room["resolved_blocker_seqs"] = merged
+    return sorted(existing - before)
 
 
 def default_unattended_state() -> dict[str, Any]:
@@ -689,6 +729,8 @@ class ChatEngine:
         questions.ensure_questions_fields(data)
         data.setdefault("user_last_read_seq", 0)
         data.setdefault("director_last_read_seq", 0)
+        if not isinstance(data.get("resolved_blocker_seqs"), list):
+            data["resolved_blocker_seqs"] = []
         return data
 
     def _save_v2(self, room_id: str, room: dict[str, Any], *, touch_updated: bool = True) -> None:
@@ -801,6 +843,11 @@ class ChatEngine:
             "unread_count": int(room.get("unread_count") or 0),
             "user_last_read_seq": int(room.get("user_last_read_seq") or 0),
             "director_last_read_seq": int(room.get("director_last_read_seq") or 0),
+            "resolved_blocker_seqs": sorted({
+                int(x)
+                for x in (room.get("resolved_blocker_seqs") or [])
+                if isinstance(x, int) and not isinstance(x, bool) and x > 0
+            }),
             "unattended": dict(ensure_unattended_state(room)),
             "open_operator_questions": len(questions.open_questions(room, audience="operator")),
             "last_message_preview": last_preview,
@@ -979,6 +1026,7 @@ class ChatEngine:
                 name=name,
                 driver_id=prov["id"],
                 model=model,
+                effort=(prov.get("default_effort") or None),
                 is_lead=(len(chosen) == 0),
                 existing_colors=used_colors,
             )
@@ -1095,6 +1143,7 @@ class ChatEngine:
             "plan_content": "",
             "created_in_discuss": [],
             "worktree_conflicts": [],
+            "resolved_blocker_seqs": [],
             "turn_diffs": {},
             "step_diffs": {},
             "usage_totals": {"input_tokens": 0, "output_tokens": 0, "credits": 0.0},
@@ -1442,6 +1491,7 @@ class ChatEngine:
                 member["cooldown_until"] = None
                 member["consecutive_failures"] = 0
                 member["last_error_kind"] = None
+                mark_blockers_resolved(room, member_id=member_id, include_signal_types=("health",))
                 health_reset_payload = {
                     "member_id": member_id,
                     "health_state": "ok",
@@ -1967,6 +2017,7 @@ class ChatEngine:
             member["catchup_chars"] = len(handoff)
             member["catchup_delivered"] = False
 
+            mark_blockers_resolved(room, member_id=member_id, include_signal_types=("health",))
             handle = str(member.get("handle") or member.get("name") or member_id)
             reason = str(switch_spec.get("reason") or "").strip()
             card_text = f"@{handle} 已平滑切换模型：{old_label} → {new_label}"
@@ -1983,6 +2034,7 @@ class ChatEngine:
                 member_name=member.get("name") or handle,
                 text=card_text,
             )
+            notice_msg["health_resolved"] = True
             self._save_v2(room_id, room)
             mem_snap = dict(member)
             summary = self._summarize_v2(room)
@@ -3470,6 +3522,7 @@ class ChatEngine:
             "plan_content": plan_content,
             "created_in_discuss": [],
             "worktree_conflicts": [],
+            "resolved_blocker_seqs": [],
             "turn_diffs": copied_diffs,
             "step_diffs": {},
             "usage_totals": {"input_tokens": 0, "output_tokens": 0, "credits": 0.0},
@@ -4801,6 +4854,8 @@ class ChatEngine:
             member_name = live_member["name"]
             model = live_member.get("model") or prov.get("default_model")
             effort = live_member.get("effort")
+            if not effort and (not live_member.get("model") or live_member.get("model") == prov.get("default_model")):
+                effort = prov.get("default_effort") or None
             live_member_snap = copy.deepcopy(live_member)
 
         accumulated_text: list[str] = []
@@ -5440,6 +5495,21 @@ class ChatEngine:
                                 "last_error_kind": None,
                                 "pending_model_switch": live_member.get("pending_model_switch"),
                             }
+                        prior_seq = int(msg["seq"]) - 1
+                        if prior_seq > 0:
+                            mark_blockers_resolved(
+                                room,
+                                member_id=mid,
+                                up_to_seq=prior_seq,
+                                include_signal_types=("health",),
+                            )
+                            if str(msg.get("signal") or "").strip().lower() != "blocker":
+                                mark_blockers_resolved(
+                                    room,
+                                    member_id=mid,
+                                    up_to_seq=prior_seq,
+                                    include_signal_types=("blocker",),
+                                )
                     if ok and not force_cold and res.get("session_id"):
                         live_member["session_id"] = res["session_id"]
                         live_member["session_cwd"] = res.get("session_cwd") or str(eff_cli_cwd)
@@ -6682,18 +6752,35 @@ class ChatEngine:
             for h in room.get("handoffs") or []:
                 if _match_step_idx(h, step_index):
                     h["status"] = res["status"]
-            if not room["worktree_conflicts"] and room.get("phase") == "conflict":
-                room["phase"] = "handoff"
-                room["status"] = "idle"
-                if room.get("workflow") == "staged":
-                    remaining = [
-                        s for s in (room.get("handoffs") or [])
-                        if s.get("status") in ("pending", "pending_merge")
-                    ]
-                    if remaining:
-                        should_resume_staged = True
-                        parallel_wt = bool(room.get("use_worktree"))
-                        room["status"] = "running"
+            if not room["worktree_conflicts"]:
+                if room.get("phase") == "conflict":
+                    room["phase"] = "handoff"
+                    room["status"] = "idle"
+                    if room.get("workflow") == "staged":
+                        remaining = [
+                            s for s in (room.get("handoffs") or [])
+                            if s.get("status") in ("pending", "pending_merge")
+                        ]
+                        if remaining:
+                            should_resume_staged = True
+                            parallel_wt = bool(room.get("use_worktree"))
+                            room["status"] = "running"
+                conflict_blocker_seqs = [
+                    int(m["seq"])
+                    for m in (room.get("messages") or [])
+                    if isinstance(m, dict)
+                    and isinstance(m.get("seq"), int)
+                    and not isinstance(m.get("seq"), bool)
+                    and int(m["seq"]) > 0
+                    and str(m.get("signal") or "").strip().lower() == "blocker"
+                    and (
+                        str(m.get("kind") or "").strip().lower() in ("worktree_conflict", "conflict")
+                        or "冲突" in str(m.get("text") or "")
+                        or "conflict" in str(m.get("text") or "").lower()
+                    )
+                ]
+                if conflict_blocker_seqs:
+                    mark_blockers_resolved(room, seqs=conflict_blocker_seqs)
             self._save_v2(room_id, room)
             summary = self._summarize_v2(room)
         self._emit("worktree_progress", room_id, {"step_index": step_index, "status": res["status"], "strategy": strategy})
@@ -6702,6 +6789,195 @@ class ChatEngine:
         if should_resume_staged:
             self._spawn_room_task(room_id, self._run_staged_handoff_and_review, room_id, parallel_wt)
         return res
+
+    def check_room_blockers(self, room_id: str) -> dict[str, Any]:
+        """Actively recheck member health, provider availability/quotas, and Git merge conflicts."""
+        with self._get_room_lock(room_id):
+            room = self._ensure_mutable_v2(room_id)
+            members_snap = [copy.deepcopy(m) for m in (room.get("members") or []) if isinstance(m, dict)]
+            conflicts_snap = [copy.deepcopy(c) for c in (room.get("worktree_conflicts") or []) if isinstance(c, dict)]
+            ws_str = room.get("workspace")
+
+        # Strictly probe providers, quotas, and Git status outside _room_lock.
+        now = time.time()
+        recoverable_ids: set[str] = set()
+        unhealthy_remaining: set[str] = set()
+        active_issues: list[str] = []
+
+        for m in members_snap:
+            if m.get("removed"):
+                continue
+            hs = str(m.get("health_state") or "ok")
+            if hs not in ("cooldown", "failing"):
+                continue
+            mid = str(m.get("id") or "")
+            if not mid:
+                continue
+            handle = str(m.get("handle") or m.get("name") or mid)
+            cd_until = m.get("cooldown_until")
+            err_kind = str(m.get("last_error_kind") or "")
+            driver_id = str(m.get("driver_id") or "")
+
+            if hs == "cooldown" and (
+                not isinstance(cd_until, (int, float))
+                or isinstance(cd_until, bool)
+                or float(cd_until) <= now
+            ):
+                recoverable_ids.add(mid)
+                continue
+
+            try:
+                prov = self.providers.get_provider_public(driver_id, refresh=True)
+            except Exception:
+                prov = None
+
+            if not prov or not prov.get("installed") or not prov.get("signed_in"):
+                unhealthy_remaining.add(mid)
+                active_issues.append(f"@{handle}: 驱动未安装或未登录")
+            elif (
+                err_kind == "usage_limit"
+                and isinstance(cd_until, (int, float))
+                and not isinstance(cd_until, bool)
+                and float(cd_until) > now
+            ):
+                try:
+                    quota = self.providers.get_provider_quota(driver_id, force=True)
+                except Exception:
+                    quota = None
+                windows = quota.get("windows") if isinstance(quota, dict) else None
+                exhausted = bool(
+                    isinstance(windows, list)
+                    and len(windows) > 0
+                    and any(
+                        isinstance(w, dict)
+                        and isinstance(w.get("remaining_percent"), (int, float))
+                        and not isinstance(w.get("remaining_percent"), bool)
+                        and float(w["remaining_percent"]) <= 1.0
+                        for w in windows
+                    )
+                )
+                if exhausted:
+                    unhealthy_remaining.add(mid)
+                    hhmm = datetime.fromtimestamp(float(cd_until)).strftime("%H:%M")
+                    active_issues.append(f"@{handle}: 限额冷却中，预计 {hhmm} 恢复")
+                else:
+                    recoverable_ids.add(mid)
+            elif (
+                err_kind == "model_unavailable"
+                and m.get("model")
+                and prov.get("models")
+                and m["model"] not in prov["models"]
+            ):
+                unhealthy_remaining.add(mid)
+                active_issues.append(f"@{handle}: 模型 {m['model']} 不可用")
+            else:
+                recoverable_ids.add(mid)
+
+        has_active_conflicts = False
+        prune_conflicts = False
+        if conflicts_snap:
+            ws = Path(ws_str) if ws_str else None
+            if ws and ws.is_dir():
+                try:
+                    if worktree_dag.is_git_repo(ws):
+                        has_unmerged = False
+                        st_proc = worktree_dag._run_git(ws, "status", "--porcelain", check=False)
+                        if st_proc.returncode == 0:
+                            for raw_line in (st_proc.stdout or "").splitlines():
+                                if len(raw_line) >= 2:
+                                    xy = raw_line[:2]
+                                    if "U" in xy or xy in ("AA", "DD"):
+                                        has_unmerged = True
+                                        break
+                        if has_unmerged or worktree_dag._merge_in_progress(ws):
+                            has_active_conflicts = True
+                            active_issues.append(f"存在 {len(conflicts_snap)} 个未解决的 Git 合并冲突")
+                        else:
+                            prune_conflicts = True
+                    else:
+                        prune_conflicts = True
+                except Exception:
+                    has_active_conflicts = True
+                    active_issues.append(f"存在 {len(conflicts_snap)} 个未解决的 Git 合并冲突")
+            else:
+                prune_conflicts = True
+
+        recovered_payloads: list[dict[str, Any]] = []
+        recovered_names: list[str] = []
+        with self._get_room_lock(room_id):
+            room = self._ensure_mutable_v2(room_id)
+            before_resolved = {
+                int(x)
+                for x in (room.get("resolved_blocker_seqs") or [])
+                if isinstance(x, int) and not isinstance(x, bool) and x > 0
+            }
+            for m in room.get("members") or []:
+                if not isinstance(m, dict) or m.get("removed"):
+                    continue
+                mid = str(m.get("id") or "")
+                if mid in recoverable_ids and str(m.get("health_state") or "ok") != "ok":
+                    m["health_state"] = "ok"
+                    m["cooldown_until"] = None
+                    m["consecutive_failures"] = 0
+                    m["last_error_kind"] = None
+                    recovered_names.append(str(m.get("name") or m.get("handle") or mid))
+                    recovered_payloads.append({
+                        "member_id": mid,
+                        "health_state": "ok",
+                        "cooldown_until": None,
+                        "consecutive_failures": 0,
+                        "last_error_kind": None,
+                        "pending_model_switch": m.get("pending_model_switch"),
+                    })
+            if prune_conflicts and room.get("worktree_conflicts"):
+                room["worktree_conflicts"] = []
+                if room.get("phase") == "conflict":
+                    room["phase"] = "chat"
+            unhealthy_ids = {
+                str(m.get("id") or "")
+                for m in (room.get("members") or [])
+                if isinstance(m, dict) and not m.get("removed") and str(m.get("health_state") or "ok") != "ok"
+            }
+            seqs_to_resolve: list[int] = []
+            for msg in room.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                seq = msg.get("seq")
+                if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+                    continue
+                sig = str(msg.get("signal") or "").strip().lower()
+                if sig not in ("blocker", "health"):
+                    continue
+                mid_msg = msg.get("member_id")
+                if msg.get("health_resolved") is True:
+                    seqs_to_resolve.append(int(seq))
+                elif mid_msg and mid_msg not in unhealthy_ids:
+                    seqs_to_resolve.append(int(seq))
+                elif not mid_msg and sig == "health":
+                    seqs_to_resolve.append(int(seq))
+                elif not mid_msg and sig == "blocker" and not has_active_conflicts:
+                    seqs_to_resolve.append(int(seq))
+            mark_blockers_resolved(room, seqs=seqs_to_resolve)
+            after_resolved = sorted({
+                int(x)
+                for x in (room.get("resolved_blocker_seqs") or [])
+                if isinstance(x, int) and not isinstance(x, bool) and x > 0
+            })
+            newly_resolved_count = len(set(after_resolved) - before_resolved)
+            self._save_v2(room_id, room)
+            summary = self._summarize_v2(room)
+
+        for payload in recovered_payloads:
+            self._emit("member_status_updated", room_id, payload)
+        self._emit("room_updated", room_id, {"room": summary})
+        return {
+            "ok": True,
+            "has_active_blockers": len(active_issues) > 0,
+            "resolved_count": newly_resolved_count,
+            "recovered_members": recovered_names,
+            "active_issues": active_issues,
+            "resolved_blocker_seqs": after_resolved,
+        }
 
     def shutdown(self) -> None:
         self._shutting_down = True

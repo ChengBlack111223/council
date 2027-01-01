@@ -278,7 +278,7 @@ export function Composer({
     const el = textareaRef.current
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`
   }, [text])
 
   const detectTriggers = (value: string, caret: number) => {
@@ -682,7 +682,7 @@ export function Composer({
       onDrop={handleDrop}
     >
       {pingBar}
-      <div className="mx-auto px-5 pb-4 pt-1.5" style={{ maxWidth: 'var(--chat-max-w)' }}>
+      <div className="mx-auto px-5 pb-3 pt-1" style={{ maxWidth: 'var(--chat-max-w)' }}>
         <div className="relative">
           {/* Drag & Drop overlay */}
           {dragActive && (
@@ -1012,7 +1012,7 @@ export function Composer({
               aria-autocomplete="list"
               aria-activedescendant={activeDescendantId}
               value={text}
-              rows={2}
+              rows={1}
               onChange={(e) => {
                 const v = e.target.value
                 setText(v)
@@ -1025,12 +1025,12 @@ export function Composer({
               onPaste={handlePaste}
               onKeyDown={handleKeyDown}
               placeholder={placeholderText}
-              className="w-full px-4 pt-3 pb-2 bg-transparent border-0 outline-none resize-none text-[14px] leading-relaxed scroller"
-              style={{ color: 'var(--text-primary)', maxHeight: 180 }}
+              className="w-full px-4 pt-2.5 pb-1 bg-transparent border-0 outline-none resize-none text-[14px] leading-[1.5] scroller"
+              style={{ color: 'var(--text-primary)', maxHeight: 144 }}
             />
 
-            <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-              <div className="flex items-center gap-0.5 min-w-0">
+            <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-1">
+              <div className="flex items-center gap-1 min-w-0">
                 <button
                   type="button"
                   onClick={() => void handleAttachButton()}
@@ -1039,9 +1039,9 @@ export function Composer({
                       ? '选择本地文件作为附件（也可拖拽或 Ctrl+V 粘贴图片）'
                       : '附加文件或路径（也可拖拽或 Ctrl+V 粘贴图片）'
                   }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-[13px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                 >
-                  <Paperclip size={14} />
+                  <Paperclip size={16} />
                   <span className="hidden sm:inline">附件</span>
                 </button>
                 {window.councilDesktop?.pickFiles && (
@@ -1049,7 +1049,7 @@ export function Composer({
                     type="button"
                     onClick={() => setShowAttachInput((v) => !v)}
                     title="手动输入文件或目录路径"
-                    className="hidden sm:inline-flex items-center px-1.5 py-1 rounded-lg text-[11px] cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                    className="hidden sm:inline-flex items-center h-8 px-2.5 rounded-lg text-[12.5px] cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                   >
                     路径
                   </button>
@@ -1059,26 +1059,26 @@ export function Composer({
                   onClick={openMentionManually}
                   title="点名群成员 (@)"
                   aria-label="点名群成员"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  className="inline-flex items-center justify-center h-8 px-2.5 rounded-lg text-[13px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                 >
-                  <AtSign size={14} />
+                  <AtSign size={16} />
                 </button>
                 <button
                   type="button"
                   onClick={openSlashManually}
                   title="快捷指令与模板 (/)"
                   aria-label="快捷指令与模板"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  className="inline-flex items-center justify-center h-8 px-2.5 rounded-lg text-[13px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                 >
-                  <Slash size={13.5} />
+                  <Slash size={15.5} />
                 </button>
                 <button
                   type="button"
                   onClick={onQuickInvite}
                   title="快速拉人进群"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-[13px] cursor-pointer text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                 >
-                  <UserPlus size={14} />
+                  <UserPlus size={16} />
                   <span className="hidden sm:inline">拉人</span>
                 </button>
 
@@ -1086,34 +1086,34 @@ export function Composer({
                   <div
                     role="group"
                     aria-label="留言板调度模式"
-                    className="ml-1 inline-flex items-center bg-[var(--bg-elevated)] rounded-lg p-0.5 gap-0.5 shrink-0"
+                    className="ml-1 inline-flex items-center bg-[var(--bg-elevated)] rounded-xl p-1 gap-1 shrink-0"
                   >
                     <button
                       type="button"
                       aria-pressed={presenceDispatch === 'lead'}
                       onClick={() => onChangePresenceDispatch('lead')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer transition-all ${
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[12.5px] font-medium cursor-pointer transition-all ${
                         presenceDispatch === 'lead'
                           ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]'
                           : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
                       title="未 @ 指定成员时先由主管统筹分配"
                     >
-                      <Crown size={11} />
+                      <Crown size={13.5} />
                       <span>主管统筹</span>
                     </button>
                     <button
                       type="button"
                       aria-pressed={presenceDispatch === 'roundtable'}
                       onClick={() => onChangePresenceDispatch('roundtable')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer transition-all ${
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[12.5px] font-medium cursor-pointer transition-all ${
                         presenceDispatch === 'roundtable'
                           ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]'
                           : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
                       title="未 @ 指定成员时全员轮流圆桌讨论"
                     >
-                      <Users size={11} />
+                      <Users size={13.5} />
                       <span>全员圆桌</span>
                     </button>
                   </div>
@@ -1125,10 +1125,10 @@ export function Composer({
                   <button
                     type="button"
                     onClick={onStop}
-                    className="h-8 px-3 rounded-lg inline-flex items-center gap-1.5 text-[12.5px] font-medium cursor-pointer transition-opacity hover:opacity-90"
+                    className="h-9 px-4 rounded-xl inline-flex items-center gap-1.5 text-[13.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
                     style={{ background: 'var(--red)', color: '#fff' }}
                   >
-                    <Square size={11} fill="currentColor" />
+                    <Square size={12} fill="currentColor" />
                     <span>停止</span>
                   </button>
                 )}
@@ -1141,9 +1141,9 @@ export function Composer({
                     (!text.trim() && attachments.length === 0 && lineComments.length === 0)
                   }
                   onClick={doSend}
-                  className="council-btn-primary h-8 px-3 rounded-lg inline-flex items-center gap-1 text-[12.5px] font-medium cursor-pointer disabled:opacity-40"
+                  className="council-btn-primary h-9 px-4 rounded-xl inline-flex items-center gap-1.5 text-[13.5px] font-semibold cursor-pointer disabled:opacity-40"
                 >
-                  <ArrowUp size={13.5} />
+                  <ArrowUp size={15.5} />
                   <span>{sending ? '发送中' : '发送'}</span>
                 </button>
               </div>

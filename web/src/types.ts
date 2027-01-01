@@ -204,6 +204,9 @@ export interface ProviderSpec {
   models: string[]
   models_scanned?: boolean
   model_labels?: Record<string, string>
+  default_effort?: string | null
+  model_efforts?: Record<string, string[]>
+  model_default_efforts?: Record<string, string>
   auth_method?: string | null
   configured_model?: string | null
   quota?: ProviderQuota | null
@@ -267,6 +270,7 @@ export interface RoomSummary {
   pinned_at?: number | null
   forked_from_room_id?: string | null
   forked_from_seq?: number | null
+  resolved_blocker_seqs?: number[]
   updated_at: string | number
   legacy?: boolean
 }
@@ -407,6 +411,7 @@ export interface ChatMessage {
   wake_member_ids?: string[]
   private_log_id?: string | null
   question_id?: string | null
+  health_resolved?: boolean
   judge_meta?: JudgeMeta | null
   scorecard?: Record<string, unknown> | null
   meta?: Record<string, unknown>
@@ -567,6 +572,15 @@ export interface TestProviderResult {
   latency_ms?: number
   reply?: string
   error?: string
+}
+
+export interface CheckBlockersResult {
+  ok: boolean
+  has_active_blockers: boolean
+  resolved_count: number
+  recovered_members: string[]
+  active_issues: string[]
+  resolved_blocker_seqs: number[]
 }
 
 export interface RoomMemoryResponse {

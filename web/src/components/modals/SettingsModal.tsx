@@ -31,6 +31,7 @@ import {
 } from 'lucide-react'
 import { api, ApiError, bumpIconEpoch } from '../../api'
 import {
+  countUniqueProviderModels,
   inferCompanyIconSlug,
   inferModelCompany,
   type ModelCompanyId,
@@ -68,6 +69,7 @@ import type {
 } from '../../types'
 import { CompanyIcon } from '../ui/CompanyIcon'
 import { Modal } from '../ui/Modal'
+import { SettingsModelPicker } from '../ui/SettingsModelPicker'
 
 export interface SettingsModalProps {
   open: boolean
@@ -175,19 +177,20 @@ function quotaBarColor(percent: number): string {
 }
 
 function providerSubtitle(p: ProviderSpec): string {
+  const uniqueCount = countUniqueProviderModels(p)
   if (p.kind === 'cli') {
     if (!p.installed) return `未安装 · ${p.status_text || '未在 PATH 中检测到'}`
     if (p.signed_in) {
-      return p.models.length > 0
-        ? `已登录 · ${p.models.length} 个模型可用`
+      return uniqueCount > 0
+        ? `已登录 · ${uniqueCount} 个模型可用`
         : '已登录 · 未扫描到可用模型，请点击刷新'
     }
     return '未登录 · 点击展开登录'
   }
   if (p.kind === 'custom_cli') {
-    return `自定义 CLI · ${p.models.length || 1} 个模型`
+    return `自定义 CLI · ${uniqueCount || 1} 个模型`
   }
-  return `API 密钥 · ${p.models.length} 个模型可用`
+  return `API 密钥 · ${uniqueCount} 个模型可用`
 }
 
 const HOST_ICON_RULES: Array<{ match: RegExp; company: ModelCompanyId; slug: string }> = [
@@ -432,7 +435,9 @@ export function SettingsModal({
   const [loginBusy, setLoginBusy] = useState<Record<string, boolean>>({})
   const [codexKeyOpen, setCodexKeyOpen] = useState(false)
   const [codexApiKey, setCodexApiKey] = useState('')
-  const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({})
+  const [modelDrafts, setModelDrafts] = useState<
+    Record<string, { model: string; effort?: string }>
+  >({})
   const [modelSaving, setModelSaving] = useState<Record<string, boolean>>({})
   const [modelSavedFlash, setModelSavedFlash] = useState<Record<string, boolean>>({})
   const [testingId, setTestingId] = useState<string | null>(null)
@@ -798,13 +803,25 @@ export function SettingsModal({
     }
   }
 
+  const getModelDraft = (p: ProviderSpec): { model: string; effort?: string } => {
+    const draft = modelDrafts[p.id]
+    if (draft) return draft
+    return {
+      model: p.default_model || p.configured_model || p.models[0] || '',
+      effort: p.default_effort || '',
+    }
+  }
+
   const handleSaveDefaultModel = async (p: ProviderSpec) => {
-    const selected = modelDrafts[p.id] ?? p.default_model ?? p.configured_model ?? p.models[0] ?? ''
-    if (!selected) return
+    const draft = getModelDraft(p)
+    if (!draft.model) return
     setModelSaving((prev) => ({ ...prev, [p.id]: true }))
     setProviderError(null)
     try {
-      await api.updateProvider(p.id, { default_model: selected })
+      await api.updateProvider(p.id, {
+        default_model: draft.model,
+        default_effort: draft.effort || '',
+      })
       await onProvidersChanged(false)
       if (!mountedRef.current) return
       setModelDrafts((prev) => {
@@ -1382,8 +1399,7 @@ export function SettingsModal({
   const renderCliDrawer = (p: ProviderSpec) => {
     const login = loginStates[p.id]
     const isLoggingIn = Boolean(loginBusy[p.id]) || login?.status === 'pending'
-    const draftModel = modelDrafts[p.id] ?? p.default_model ?? p.configured_model ?? p.models[0] ?? ''
-    const modelOptions = p.models.length > 0 ? p.models : draftModel ? [draftModel] : []
+    const draft = getModelDraft(p)
     const isCodex = p.id.toLowerCase() === 'codex'
 
     return (
@@ -1547,30 +1563,21 @@ export function SettingsModal({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-            <select
-              value={draftModel}
-              onChange={(e) =>
-                setModelDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
-              }
-              disabled={modelOptions.length === 0}
-              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border text-[12.5px]"
-              style={{ background: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-            >
-              {modelOptions.length === 0 ? (
-                <option value="">暂无可用模型</option>
-              ) : (
-                modelOptions.map((m) => (
-                  <option key={m} value={m}>
-                    {p.model_labels?.[m] || m}
-                  </option>
-                ))
-              )}
-            </select>
+            <div className="flex-1 min-w-0">
+              <SettingsModelPicker
+                provider={p}
+                value={draft}
+                disabled={p.models.length === 0 && !draft.model}
+                onChange={(next) =>
+                  setModelDrafts((prev) => ({ ...prev, [p.id]: next }))
+                }
+              />
+            </div>
             <button
               type="button"
-              disabled={!draftModel || Boolean(modelSaving[p.id])}
+              disabled={!draft.model || Boolean(modelSaving[p.id])}
               onClick={() => void handleSaveDefaultModel(p)}
-              className="council-btn-surface inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] font-medium shrink-0 cursor-pointer"
+              className="council-btn-surface inline-flex items-center gap-1 px-3 h-[40px] rounded-xl text-[12px] font-medium shrink-0 cursor-pointer"
               style={
                 modelSavedFlash[p.id]
                   ? { borderColor: 'var(--ink)', color: 'var(--text-primary)' }
@@ -1586,29 +1593,9 @@ export function SettingsModal({
             </button>
           </div>
 
-          {p.models.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pt-0.5">
-              {p.models.map((m) => {
-                const label = p.model_labels?.[m] || m
-                const isDefault = m === (p.default_model || draftModel)
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    title={label !== m ? m : undefined}
-                    onClick={() => setModelDrafts((prev) => ({ ...prev, [p.id]: m }))}
-                    className={`px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-colors ${
-                      isDefault
-                        ? 'border-[var(--ink)] bg-[var(--bg-elevated)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-xs)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                )
-              })}
-            </div>
-          )}
+          <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+            共 {countUniqueProviderModels(p)} 个可用模型 · 悬停模型或使用底部栏切换推理强度
+          </p>
         </div>
 
         {/* 测试连接 */}
@@ -1631,6 +1618,7 @@ export function SettingsModal({
   const renderCustomDrawer = (p: ProviderSpec) => {
     const fetchMsg = savedFetchMsg[p.id]
     const isApi = p.kind === 'openai_api' || p.kind === 'anthropic_api'
+    const draft = getModelDraft(p)
 
     return (
       <div
@@ -1659,20 +1647,44 @@ export function SettingsModal({
               参数模板：{Array.isArray(p.config.args_template) ? p.config.args_template.join(' ') : p.config.args_template}
             </div>
           )}
-          <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-            默认模型：<span className="font-mono">{p.default_model || '—'}</span>
-          </div>
-          {p.models.length > 0 && (
-            <div className="flex flex-wrap gap-1">
-              {p.models.map((m) => (
-                <span
-                  key={m}
-                  className="px-2 py-0.5 rounded-full font-mono text-[10.5px]"
-                  style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+          {p.models.length > 0 ? (
+            <div className="space-y-1.5 pt-0.5">
+              <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+                <div className="flex-1 min-w-0">
+                  <SettingsModelPicker
+                    provider={p}
+                    value={draft}
+                    onChange={(next) =>
+                      setModelDrafts((prev) => ({ ...prev, [p.id]: next }))
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={!draft.model || Boolean(modelSaving[p.id])}
+                  onClick={() => void handleSaveDefaultModel(p)}
+                  className="council-btn-surface inline-flex items-center gap-1 px-3 h-[40px] rounded-xl text-[12px] font-medium shrink-0 cursor-pointer"
+                  style={
+                    modelSavedFlash[p.id]
+                      ? { borderColor: 'var(--ink)', color: 'var(--text-primary)' }
+                      : undefined
+                  }
                 >
-                  {p.model_labels?.[m] || m}
-                </span>
-              ))}
+                  {modelSaving[p.id] ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : modelSavedFlash[p.id] ? (
+                    <Check size={12} />
+                  ) : null}
+                  {modelSavedFlash[p.id] ? '已保存' : '保存默认模型'}
+                </button>
+              </div>
+              <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                共 {countUniqueProviderModels(p)} 个可用模型 · 悬停模型或使用底部栏切换推理强度
+              </p>
+            </div>
+          ) : (
+            <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+              默认模型：<span className="font-mono">{p.default_model || '—'}</span>
             </div>
           )}
         </div>
