@@ -311,23 +311,19 @@ dialog.council-dialog::backdrop {
 @media (prefers-reduced-motion: no-preference) {
   dialog.council-dialog {
     opacity: 0;
-    scale: 0.975;
     transition:
       opacity 150ms cubic-bezier(0.2, 0, 0, 1),
-      scale 150ms cubic-bezier(0.2, 0, 0, 1),
       display 150ms cubic-bezier(0.2, 0, 0, 1) allow-discrete,
       overlay 150ms cubic-bezier(0.2, 0, 0, 1) allow-discrete;
   }
 
   dialog.council-dialog[open] {
     opacity: 1;
-    scale: 1;
   }
 
   @starting-style {
     dialog.council-dialog[open] {
       opacity: 0;
-      scale: 0.975;
     }
   }
 
@@ -348,6 +344,16 @@ dialog.council-dialog::backdrop {
       opacity: 0;
     }
   }
+}
+
+/* Top-layer reset for portaled ModelPicker dropdowns and flyouts */
+[popover].council-picker-popover {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  inset: auto;
 }
 
 /* Top-layer accessible context menu (modern-web-guidance) */

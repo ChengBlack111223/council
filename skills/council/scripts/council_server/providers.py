@@ -13,6 +13,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,6 +31,10 @@ _CODEBUDDY_MODELS_RE = re.compile(
     r"--model\b(?:(?!\n\s+-[-\w]).)*?Currently supported\s*:\s*\(([^)]+)\)",
     re.DOTALL | re.IGNORECASE,
 )
+_OPENCODE_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_OPENCODE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:@-]+$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_OPENCODE_VERSION_CACHE: dict[tuple[str, float], tuple[int, int, int]] = {}
 _DISCOVERY_TIMEOUT = 15.0
 _QUOTA_TTL = 60.0
 _LOGIN_POLL_INTERVAL = 3.0
@@ -43,6 +48,7 @@ _ERROR_CAUSE_LABELS: dict[str, str] = {
     "network": "Network error",
     "context_full": "Context window full",
     "model_unavailable": "Model unavailable",
+    "config_error": "Workspace confinement error",
     "cli_error": "Provider error",
 }
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
@@ -254,14 +260,128 @@ def kill_tree(proc: subprocess.Popen) -> bool:
         return killed
 
 
+def _opencode_desktop_paths() -> list[Path]:
+    """Return known platform locations for OpenCode Desktop and standalone CLI binaries."""
+    paths: list[Path] = []
+    if WINDOWS:
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            paths.append(Path(local_app_data) / "Programs" / "ai.opencode.desktop" / "opencode-cli.exe")
+    if sys.platform == "darwin":
+        paths.append(Path("/Applications/OpenCode.app/Contents/MacOS/opencode-cli"))
+    paths.append(Path.home() / ".opencode" / "bin" / ("opencode.exe" if WINDOWS else "opencode"))
+    return paths
+
+
+def _resolve_opencode_shim(path: Path) -> Path | None:
+    """Resolve a Windows OpenCode shim script (.cmd/.bat/.ps1) to its native executable."""
+    if not WINDOWS or path.suffix.lower() not in (".cmd", ".bat", ".ps1"):
+        return None
+    candidates = (
+        path.parent / "node_modules" / "opencode-ai" / "bin" / "opencode.exe",
+        path.parent / "node_modules" / "opencode-ai" / "node_modules" / "opencode-windows-x64" / "bin" / "opencode.exe",
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _opencode_version_tuple(exe: Path) -> tuple[int, int, int]:
+    """Probe and mtime-cache an OpenCode executable's semantic version tuple."""
+    try:
+        mtime = exe.stat().st_mtime
+    except OSError:
+        return (0, 0, 0)
+    cache_key = (str(exe), mtime)
+    cached = _OPENCODE_VERSION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    ver = (0, 0, 0)
+    try:
+        kw: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "timeout": 5,
+        }
+        if WINDOWS:
+            kw["creationflags"] = CREATE_NO_WINDOW
+        proc = subprocess.run([str(exe), "--version"], **kw)
+        combined = (
+            proc.stdout.decode("utf-8", errors="replace")
+            + "\n"
+            + proc.stderr.decode("utf-8", errors="replace")
+        )
+        match = _OPENCODE_VERSION_RE.search(combined)
+        if match:
+            ver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except (OSError, subprocess.SubprocessError):
+        ver = (0, 0, 0)
+    _OPENCODE_VERSION_CACHE[cache_key] = ver
+    return ver
+
+
+def _resolve_opencode_candidates() -> list[Path]:
+    """Collect unique OpenCode executables sorted descending by version."""
+    raw_candidates: list[Path] = list(_opencode_desktop_paths())
+    for name in ("opencode-cli", "opencode"):
+        found = shutil.which(name)
+        if not found:
+            continue
+        p = Path(found)
+        if name == "opencode" and WINDOWS and p.suffix.lower() in (".cmd", ".bat", ".ps1"):
+            unwrapped = _resolve_opencode_shim(p)
+            if unwrapped is None:
+                continue
+            p = unwrapped
+        raw_candidates.append(p)
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for p in raw_candidates:
+        try:
+            if not p.is_file():
+                continue
+            real_key = os.path.normcase(os.path.realpath(str(p)))
+        except OSError:
+            continue
+        if real_key in seen:
+            continue
+        seen.add(real_key)
+        unique.append(p)
+
+    if len(unique) > 1:
+        unique.sort(key=_opencode_version_tuple, reverse=True)
+    return unique
+
+
 def resolve_cli_prefix(provider_id: str, override: str | None = None) -> list[str]:
     """Resolve a CLI executable into an argv prefix, bypassing Windows cmd.exe shims."""
     exe_map = {
         "codebuddy": "codebuddy",
+        "opencode": "opencode",
         "gemini": "agy",
         "codex": "codex",
         "claude": "claude",
     }
+    if provider_id == "opencode":
+        if override:
+            ov = Path(override)
+            if not ov.is_file():
+                raise ProviderError(f"CLI executable not found: {override}")
+            if WINDOWS and ov.suffix.lower() in (".cmd", ".bat", ".ps1"):
+                resolved = _resolve_opencode_shim(ov)
+                if resolved is None:
+                    raise ProviderError(f"Cannot safely launch Windows shim {ov} without native opencode.exe binary.")
+                return [str(resolved)]
+            return [str(ov)]
+        candidates = _resolve_opencode_candidates()
+        if not candidates:
+            raise ProviderError("opencode is not on PATH.")
+        return [str(candidates[0])]
     if override:
         ov = Path(override)
         if not ov.is_file():
@@ -768,6 +888,14 @@ def infer_model_family(driver_id: str, model: str | None) -> str:
             return "xiaomi"
         if "grok" in m:
             return "xai"
+        if "nemotron" in m:
+            return "nvidia"
+        if "gemma" in m:
+            return "gemini"
+        if "llama" in m:
+            return "meta"
+        if "mistral" in m:
+            return "mistral"
         if any(tok in m for tok in ("claude", "opus", "sonnet", "haiku")):
             return "claude"
         if "gpt" in m or "codex" in m or _OPENAI_O_SERIES_RE.search(m):
@@ -1141,6 +1269,199 @@ def _discover_codebuddy_models(prefix: list[str]) -> dict[str, Any]:
     return {"models": ids, "model_labels": {}, "configured_model": configured}
 
 
+_OPENCODE_TOKEN_MAP: dict[str, str] = {
+    "gpt": "GPT",
+    "glm": "GLM",
+    "step": "Step",
+    "claude": "Claude",
+    "gemini": "Gemini",
+    "deepseek": "DeepSeek",
+    "kimi": "Kimi",
+    "minimax": "MiniMax",
+    "qwen": "Qwen",
+    "mimo": "MiMo",
+    "hunyuan": "Hunyuan",
+    "grok": "Grok",
+    "nemotron": "Nemotron",
+    "gemma": "Gemma",
+    "llama": "Llama",
+    "mistral": "Mistral",
+    "openai": "OpenAI",
+    "codex": "Codex",
+    "vl": "VL",
+    "it": "IT",
+    "fp8": "FP8",
+    "bf16": "BF16",
+    "api": "API",
+    "ai": "AI",
+    "r1": "R1",
+    "r2": "R2",
+    "hy3": "HY3",
+    "hy4": "HY4",
+    "o1": "o1",
+    "o3": "o3",
+    "o4": "o4",
+}
+_OPENCODE_AUTH_KEYWORD_RE = re.compile(r"\b(?:stored|environment|oauth|api)\b", re.IGNORECASE)
+_OPENCODE_AUTH_SKIP_NAMES = frozenset(
+    {"provider", "providers", "credentials", "credential", "status", "type", "source", "none", "env", "api", "oauth", "stored", "environment"}
+)
+
+
+def _format_opencode_model_label(model_id: str) -> str:
+    """Format an OpenCode `provider/model` ID into a clean display label without effort suffixes."""
+    if "/" not in model_id:
+        return model_id
+    ns, bare = model_id.split("/", 1)
+    ns_low = ns.lower()
+    bare_low = bare.lower()
+    channel_map = {
+        "opencode-go": "Go",
+        "opencode": "Free" if bare_low.endswith("-free") else "OpenCode",
+        "google": "Google",
+        "deepseek": "DeepSeek",
+        "anthropic": "Anthropic",
+        "openai": "OpenAI",
+    }
+    tag = channel_map.get(ns_low, ns)
+    if tag == "Free" and bare_low.endswith("-free"):
+        bare = bare[:-5]
+
+    raw_tokens = [tok for tok in re.split(r"[-_]+", bare) if tok]
+    if not raw_tokens:
+        return f"{model_id} ({tag})"
+
+    def _fmt_token(tok: str) -> str:
+        low = tok.lower()
+        if low in _OPENCODE_TOKEN_MAP:
+            return _OPENCODE_TOKEN_MAP[low]
+        if re.match(r"^\d+(\.\d+)?[bkm]$", low):
+            return tok.upper()
+        if re.match(r"^v\d+(\.\d+)?$", low):
+            return "V" + tok[1:]
+        if re.match(r"^qwen\d", low):
+            return "Qwen" + tok[4:]
+        if re.match(r"^minimax\d", low):
+            return "MiniMax" + tok[7:]
+        if re.match(r"^[km]\d+(\.\d+)?$", low):
+            return tok[0].upper() + tok[1:]
+        if re.match(r"^a\d+b$", low):
+            return tok.upper()
+        if tok.isdigit() or re.match(r"^\d+(\.\d+)+$", tok):
+            return tok
+        if any(ch.isupper() for ch in tok):
+            return tok
+        return tok.capitalize()
+
+    fmt_tokens = [_fmt_token(tok) for tok in raw_tokens]
+    if raw_tokens[0].lower() in ("gpt", "glm", "step") and len(fmt_tokens) > 1 and fmt_tokens[1][:1].isdigit():
+        head = f"{fmt_tokens[0]}-{fmt_tokens[1]}"
+        pretty = " ".join([head, *fmt_tokens[2:]])
+    else:
+        pretty = " ".join(fmt_tokens)
+    return f"{pretty} ({tag})"
+
+
+def _parse_opencode_models(stdout: str) -> tuple[list[str], dict[str, str]]:
+    """Parse `opencode models` stdout into deduplicated model IDs and formatted labels."""
+    clean = _ANSI_ESCAPE_RE.sub("", stdout or "")
+    ids: list[str] = []
+    labels: dict[str, str] = {}
+    seen: set[str] = set()
+    for raw_line in clean.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        token = line.split()[0]
+        if not _OPENCODE_MODEL_ID_RE.match(token):
+            continue
+        if token in seen:
+            continue
+        seen.add(token)
+        ids.append(token)
+        labels[token] = _format_opencode_model_label(token)
+    return ids, labels
+
+
+def _parse_opencode_auth_list(stdout: str) -> tuple[bool, list[str]]:
+    """Parse `opencode auth list` stdout into (has_auth, provider_names)."""
+    clean = _ANSI_ESCAPE_RE.sub("", stdout or "")
+    providers: list[str] = []
+    seen: set[str] = set()
+    for raw_line in clean.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line[0] in "┌└├┐┘┤─━":
+            continue
+        if line.startswith("│"):
+            line = line.lstrip("│").strip()
+            if not line:
+                continue
+        if line[0] in "●◆○•*":
+            line = line.lstrip("●◆○•* \t").strip()
+            if not line:
+                continue
+        if re.match(r"^[-=─━\s]+$", line):
+            continue
+        low = line.lower()
+        if low.startswith(("error:", "no credentials", "no providers", "no auth")):
+            continue
+        if re.match(r"^provider\b", low):
+            continue
+        if re.match(r"^\d+\s+(?:credential|credentials|provider|providers)\b", low):
+            continue
+        cols = re.split(r"\s{2,}", line)
+        if not (_OPENCODE_AUTH_KEYWORD_RE.search(low) or len(cols) >= 2):
+            continue
+        name = (cols[0] if len(cols) >= 2 else line.split()[0]).strip()
+        if not name or name.isdigit() or name.lower() in _OPENCODE_AUTH_SKIP_NAMES:
+            continue
+        if name not in seen:
+            seen.add(name)
+            providers.append(name)
+    return (len(providers) > 0), providers
+
+
+def _discover_opencode_models(prefix: list[str]) -> dict[str, Any]:
+    """Discover OpenCode CLI models via `opencode models`."""
+    empty: dict[str, Any] = {
+        "models": [],
+        "model_labels": {},
+        "configured_model": None,
+        "error": None,
+    }
+    try:
+        kw: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "timeout": _DISCOVERY_TIMEOUT,
+            "env": _no_color_env(),
+        }
+        if WINDOWS:
+            kw["creationflags"] = CREATE_NO_WINDOW
+        out = subprocess.run(prefix + ["models"], **kw)
+    except (OSError, subprocess.SubprocessError) as exc:
+        empty["error"] = str(exc)[:200]
+        return empty
+    stdout_text = out.stdout.decode("utf-8", errors="replace")
+    stderr_text = out.stderr.decode("utf-8", errors="replace")
+    err: str | None = None
+    if out.returncode != 0:
+        raw_err = _ANSI_ESCAPE_RE.sub("", (stderr_text.strip() or stdout_text.strip()))
+        if "has no session table" in raw_err.lower():
+            err = "OpenCode CLI version is older than local opencode.db; upgrade opencode CLI or install OpenCode Desktop"
+        else:
+            err = raw_err[:200] or f"opencode models exited {out.returncode}"
+    ids, labels = _parse_opencode_models(stdout_text)
+    return {
+        "models": ids,
+        "model_labels": labels,
+        "configured_model": None,
+        "error": err,
+    }
+
+
 def _discover_agy_models(prefix: list[str]) -> dict[str, Any]:
     """Discover Antigravity CLI models and configured default model."""
     empty: dict[str, Any] = {
@@ -1390,6 +1711,25 @@ def _builtin_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "id": "opencode",
+            "kind": "cli",
+            "name": "OpenCode",
+            "builtin": True,
+            "default_hidden": False,
+            "enabled": True,
+            "default_model": "",
+            "models": [],
+            "capabilities": {
+                "streaming": True,
+                "read_fs": True,
+                "write_fs": True,
+                "shell": True,
+                "strict_readonly": True,
+                "worktree": True,
+                "context_window": None,
+            },
+        },
+        {
             "id": "gemini",
             "kind": "cli",
             "name": "Google Antigravity",
@@ -1559,6 +1899,34 @@ class ProviderRegistry:
                 result["status_text"] = f"Ready ({version_str})" if (signed_in and version_str) else (
                     "Ready" if signed_in else "Not signed in"
                 )
+            elif provider_id == "opencode":
+                auth_out = ""
+                try:
+                    auth = subprocess.run(prefix + ["auth", "list"], **{**kw, "env": _no_color_env()})
+                    auth_out = auth.stdout.decode("utf-8", errors="replace")
+                except (OSError, subprocess.SubprocessError):
+                    auth_out = ""
+                has_auth, auth_names = _parse_opencode_auth_list(auth_out)
+                disc = _discover_opencode_models(prefix)
+                models = list(disc.get("models") or [])
+                signed_in = bool((ver.returncode == 0) and (has_auth or len(models) > 0))
+                result["signed_in"] = signed_in
+                result["models"] = models
+                result["model_labels"] = dict(disc.get("model_labels") or {})
+                result["configured_model"] = disc.get("configured_model")
+                if signed_in:
+                    result["auth_method"] = "oauth"
+                    result["account_label"] = ", ".join(auth_names[:4]) if auth_names else None
+                    if version_str and (models or not disc.get("error")):
+                        result["status_text"] = f"Ready ({version_str})"
+                    elif not models and disc.get("error"):
+                        result["status_text"] = f"Scan failed: {disc['error'][:80]}"
+                    else:
+                        result["status_text"] = "Ready"
+                else:
+                    result["status_text"] = (
+                        f"Scan failed: {disc['error'][:80]}" if disc.get("error") else "Not signed in"
+                    )
             else:
                 result["signed_in"] = ver.returncode == 0
                 result["status_text"] = (
@@ -1569,7 +1937,7 @@ class ProviderRegistry:
             result["signed_in"] = None
             result["status_text"] = f"Installed (probe failed: {type(exc).__name__})"
 
-        if result["signed_in"] is True:
+        if result["signed_in"] is True and provider_id != "opencode":
             result["auth_method"] = "oauth"
             if provider_id == "gemini":
                 disc = _discover_agy_models(prefix)
@@ -1734,7 +2102,7 @@ class ProviderRegistry:
                     if not cached or (now - cached[0]) >= self._probe_ttl:
                         needs_probe.append(b)
         if len(needs_probe) > 1:
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=5) as pool:
                 futures = [
                     pool.submit(self._probe_cli, b["id"], (b.get("config") or {}).get("cli_path"), force=refresh)
                     for b in needs_probe
@@ -2055,7 +2423,7 @@ class ProviderRegistry:
         on_complete: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Start CLI authentication flow (API-key login for Codex or interactive console login)."""
-        if provider_id not in ("gemini", "codex", "claude", "codebuddy"):
+        if provider_id not in ("gemini", "codex", "claude", "codebuddy", "opencode"):
             raise ProviderError(f"Interactive login is not supported for provider '{provider_id}'.")
         prov = self.get_provider_internal(provider_id)
         cli_override = ((prov or {}).get("config") or {}).get("cli_path") if prov else None
@@ -2120,6 +2488,7 @@ class ProviderRegistry:
             "codex": ["login"],
             "claude": ["auth", "login"],
             "codebuddy": [],
+            "opencode": ["auth", "login"],
         }
         cmd = list(prefix) + login_args[provider_id]
         popen_kw: dict[str, Any] = {}
@@ -2533,6 +2902,15 @@ def classify_provider_error(
     ):
         cause = "model_unavailable"
         retryable = False
+    elif any(
+        kw in low
+        for kw in (
+            "cannot be confined to subfolder",
+            "use repo root",
+        )
+    ):
+        cause = "config_error"
+        retryable = False
 
     return {
         "cause": cause,
@@ -2695,6 +3073,23 @@ def _run_provider_turn_once(
         )
     if pid == "codex":
         return _run_codex_cli(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            model=eff_model,
+            effort=effort,
+            session_id=session_id,
+            workspace=workspace,
+            cli_cwd=cli_cwd,
+            read_only=read_only,
+            timeout=timeout,
+            cancel_token=cancel_token,
+            on_delta=on_delta,
+            on_step=on_step,
+            on_usage=on_usage,
+            attachments=attachments,
+        )
+    if pid == "opencode":
+        return _run_opencode_cli(
             prompt=prompt,
             system_prompt=system_prompt,
             model=eff_model,
@@ -3055,7 +3450,8 @@ def _run_gemini_cli(
                     # Honor gemini.md: cannot confine inside a subfolder of a trusted project/git repo.
                     raise ProviderError(
                         f"Antigravity (gemini/agy) cannot be confined to subfolder {ws} inside {owner}. "
-                        f"Use repo root {owner} or switch this member to read-only."
+                        f"Use repo root {owner} or switch this member to read-only. "
+                        "请在房间开启外部隔离 worktree，或将该成员切换为「只读顾问」。"
                     )
                 cwd = owner_path
                 allow.append(f"write_file({owner})")
@@ -3360,6 +3756,200 @@ def _run_codex_cli(
         "session_id": state["session_id"],
         "session_cwd": str(cwd),
         "model": model,
+        "usage": state["usage"],
+        "steps": state["steps"],
+        "seconds": round(elapsed, 2),
+        "error": err,
+    }
+
+
+def _safe_usage_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_opencode_event(
+    event: dict[str, Any],
+    state: dict[str, Any],
+    on_delta: Callable[[str, str], None] | None = None,
+    on_step: Callable[[dict[str, Any]], None] | None = None,
+    on_usage: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    """Parse one OpenCode JSON event line into state and live callbacks."""
+    part = event.get("part") if isinstance(event.get("part"), dict) else {}
+    sid = event.get("sessionID") or event.get("session_id") or part.get("sessionID") or part.get("session_id")
+    if sid:
+        state["session_id"] = str(sid)
+
+    etype = str(event.get("type") or "").strip().lower()
+    ptype = str(part.get("type") or "").strip().lower()
+
+    if etype == "text" or ptype == "text":
+        chunk = str(part.get("text") or event.get("text") or "")
+        if chunk:
+            state["text_chunks"].append(chunk)
+            if on_delta:
+                on_delta("text", chunk)
+    elif etype == "reasoning" or ptype == "reasoning":
+        chunk = str(part.get("text") or part.get("reasoning") or event.get("text") or "")
+        if chunk and on_delta:
+            on_delta("thinking", chunk)
+    elif etype == "tool_use" or ptype == "tool":
+        tname = str(part.get("tool") or part.get("name") or "tool")
+        tstate = part.get("state") if isinstance(part.get("state"), dict) else {}
+        tinput = tstate.get("input") if isinstance(tstate.get("input"), dict) else {}
+        target = (
+            tinput.get("path")
+            or tinput.get("filePath")
+            or tinput.get("pattern")
+            or tinput.get("command")
+            or tinput.get("query")
+            or tstate.get("title")
+            or tname
+        )
+        raw_st = str(tstate.get("status") or "").lower()
+        if raw_st in ("completed", "done", "success"):
+            st_val = "ok"
+        elif raw_st in ("error", "failed", "denied"):
+            st_val = "no"
+        else:
+            st_val = "run"
+        step_id = str(part.get("id") or part.get("callID") or part.get("partID") or "") or None
+        step = {
+            "id": step_id,
+            "tool": tname,
+            "kind": _tool_kind(tname),
+            "text": str(target)[:240],
+            "state": st_val,
+        }
+        _upsert_step(state["steps"], step)
+        if on_step:
+            on_step(step)
+    elif etype == "step_finish" or ptype == "step-finish":
+        tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        inp = _safe_usage_int(tokens.get("input"))
+        out = _safe_usage_int(tokens.get("output"))
+        cread = _safe_usage_int(cache.get("read"))
+        cwrite = _safe_usage_int(cache.get("write"))
+        usage = dict(state.get("usage") or {})
+        usage["input_tokens"] = _safe_usage_int(usage.get("input_tokens")) + inp
+        usage["output_tokens"] = _safe_usage_int(usage.get("output_tokens")) + out
+        usage["cache_read_tokens"] = _safe_usage_int(usage.get("cache_read_tokens")) + cread
+        step_ctx = inp + cread + cwrite
+        if step_ctx > 0:
+            usage["context_used"] = step_ctx
+        raw_cost = part.get("cost")
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and float(raw_cost) > 0:
+            usage["cost_usd"] = round(float(usage.get("cost_usd") or 0.0) + float(raw_cost), 6)
+        state["usage"] = usage
+        if on_usage and usage:
+            on_usage(dict(usage))
+
+    raw_err = event.get("error") or part.get("error")
+    if etype == "error" or raw_err:
+        err_msg = ""
+        if isinstance(raw_err, dict):
+            data = raw_err.get("data") if isinstance(raw_err.get("data"), dict) else {}
+            err_msg = str(data.get("message") or raw_err.get("message") or raw_err.get("name") or "")
+        elif raw_err:
+            err_msg = str(raw_err)
+        elif etype == "error":
+            err_msg = str(event.get("message") or part.get("message") or "OpenCode returned an error")
+        if err_msg.strip():
+            state["error"] = err_msg.strip()
+
+
+def _run_opencode_cli(
+    *,
+    prompt: str,
+    system_prompt: str,
+    model: str | None,
+    effort: str | None,
+    session_id: str | None,
+    workspace: Path | None,
+    cli_cwd: Path | None = None,
+    read_only: bool,
+    timeout: int,
+    cancel_token: TurnCancelToken | None,
+    on_delta: Callable[[str, str], None] | None,
+    on_step: Callable[[dict[str, Any]], None] | None,
+    on_usage: Callable[[dict[str, Any]], None] | None,
+    attachments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Invoke OpenCode CLI (`opencode run --format json`) with v1/v2 flag adaptation."""
+    prefix = resolve_cli_prefix("opencode")
+    is_v2 = _opencode_version_tuple(Path(prefix[0])) >= (2, 0, 0)
+    full_prompt = _compose_prompt(system_prompt, prompt)
+    state: dict[str, Any] = {
+        "session_id": None,
+        "model": model,
+        "text_chunks": [],
+        "steps": [],
+        "usage": {},
+        "error": None,
+    }
+    with tempfile.TemporaryDirectory(prefix="council-oc-") as tmp_dir:
+        cwd = _resolve_cli_cwd(workspace, cli_cwd, Path(tmp_dir))
+        cmd = list(prefix) + ["run", "--format", "json", "--thinking"]
+        if is_v2:
+            cmd.append("--archived")
+        if read_only:
+            cmd += ["--agent", "plan"]
+        else:
+            cmd += ["--agent", "build", "--auto"]
+        if model and model.strip():
+            clean_model = model.strip()
+            if effort and effort.strip():
+                eff = effort.strip().lower()
+                if is_v2:
+                    cmd += ["-m", clean_model if "#" in clean_model else f"{clean_model}#{eff}"]
+                else:
+                    cmd += ["-m", clean_model, "--variant", eff]
+            else:
+                cmd += ["-m", clean_model]
+        if session_id:
+            cmd += ["-s", session_id]
+        for att_path, _mime in _iter_valid_attachment_paths(attachments):
+            cmd += ["-f", str(att_path)]
+
+        def handle_line(line: str) -> None:
+            if not line.lstrip().startswith("{"):
+                return
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                return
+            if isinstance(ev, dict):
+                parse_opencode_event(ev, state, on_delta=on_delta, on_step=on_step, on_usage=on_usage)
+
+        rc, stderr_text, elapsed = _spawn_streaming_cli(
+            cmd,
+            cwd=cwd,
+            stdin_text=full_prompt,
+            timeout=timeout,
+            cancel_token=cancel_token,
+            on_line=handle_line,
+            env_extra={"NO_COLOR": "1"},
+        )
+
+    final_text = "".join(state["text_chunks"])
+    err = state["error"]
+    if rc != 0 and not err:
+        err = f"opencode exited {rc}" + (f": {stderr_text[:300]}" if stderr_text else "")
+    if not err and not final_text.strip():
+        err = "OpenCode returned no answer."
+    _finalize_running_steps(state["steps"], ok=not err)
+    return {
+        "ok": not err,
+        "text": final_text,
+        "session_id": state["session_id"],
+        "session_cwd": str(cwd),
+        "model": state["model"] or model,
         "usage": state["usage"],
         "steps": state["steps"],
         "seconds": round(elapsed, 2),

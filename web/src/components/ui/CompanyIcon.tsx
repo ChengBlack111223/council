@@ -92,6 +92,22 @@ export function CompanyIcon({ company, iconSlug, size = 18, className = '' }: Co
     )
   }
 
+  if (targetSlug === 'opencode') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className={baseClass}
+        aria-hidden="true"
+      >
+        <rect x="4" y="4" width="16" height="16" rx="2.5" stroke="currentColor" strokeWidth="2.4" />
+        <rect x="9" y="9" width="6" height="6" rx="0.8" fill="currentColor" opacity="0.45" />
+      </svg>
+    )
+  }
+
   switch (company) {
     case 'starred':
       return (

@@ -162,6 +162,8 @@ export function inferModelCompany(
     if (m.includes('nemotron') || m.includes('nvidia')) return 'nvidia'
     if (m.includes('command') || m.includes('cohere')) return 'cohere'
     if (m.includes('sonar') || m.includes('perplexity')) return 'perplexity'
+    if (m.startsWith('google/')) return 'google'
+    if (m.startsWith('deepseek/')) return 'deepseek'
   }
 
   const fallback = `${driverId || ''} ${providerName || ''}`.trim().toLowerCase()
@@ -278,6 +280,9 @@ export function resolveAvatarBrand(opts: {
       } else if (d === 'codebuddy') {
         company = 'tencent'
         iconSlug = 'codebuddy'
+      } else if (d === 'opencode') {
+        company = 'other'
+        iconSlug = 'opencode'
       } else {
         const fallbackSlug = inferModelIconSlug(model || name, 'other', driverId || undefined)
         if (fallbackSlug) {
@@ -294,6 +299,8 @@ export function resolveAvatarBrand(opts: {
     driverOverlaySlug = 'codebuddy'
   } else if ((d === 'gemini' || d === 'agy') && company !== 'google') {
     driverOverlaySlug = 'antigravity'
+  } else if (d === 'opencode' && iconSlug !== 'opencode') {
+    driverOverlaySlug = 'opencode'
   }
 
   return {
@@ -536,6 +543,7 @@ const FLAG_EFFORT_DRIVERS: Record<string, EffortTierId[]> = {
   codebuddy: ['default', 'low', 'medium', 'high', 'xhigh'],
   codex: ['default', 'low', 'medium', 'high', 'xhigh'],
   claude: ['default', 'low', 'medium', 'high'],
+  opencode: ['default', 'low', 'medium', 'high', 'max'],
 }
 
 export interface ModelEffortOption {

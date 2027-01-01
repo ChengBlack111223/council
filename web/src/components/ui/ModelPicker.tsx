@@ -142,6 +142,31 @@ interface HoveredFlyoutState {
 const FLYOUT_WIDTH = 168
 const FLYOUT_CLOSE_DELAY_MS = 140
 
+function getViewportScale(): number {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return 1
+  const raw = Number.parseFloat(getComputedStyle(document.documentElement).zoom || '1')
+  return Number.isFinite(raw) && raw > 0 ? raw : 1
+}
+
+function useTopLayerPopover(ref: React.RefObject<HTMLElement | null>, active: boolean) {
+  useLayoutEffect(() => {
+    const el = ref.current as (HTMLElement & { showPopover?: () => void; hidePopover?: () => void }) | null
+    if (!active || !el || typeof el.showPopover !== 'function') return
+    try {
+      el.showPopover()
+    } catch {
+      // Already open or unsupported in environment.
+    }
+    return () => {
+      try {
+        el.hidePopover?.()
+      } catch {
+        // Ignore if already hidden or detached.
+      }
+    }
+  }, [ref, active])
+}
+
 export function ModelPickerPanel(props: ModelPickerPanelProps) {
   const {
     providers,
@@ -446,18 +471,22 @@ export function ModelPickerPanel(props: ModelPickerPanelProps) {
   const flyoutStyle = useMemo<CSSProperties | null>(() => {
     if (!hoveredFlyout) return null
     const { group, rowRect, panelRect } = hoveredFlyout
-    const vw = window.innerWidth
-    const vh = window.innerHeight
+    const scale = getViewportScale()
+    const vw = window.innerWidth / scale
+    const vh = window.innerHeight / scale
+    const panelRight = panelRect.right / scale
+    const panelLeft = panelRect.left / scale
+    const rowTop = rowRect.top / scale
     const margin = 8
     const estimatedHeight = 32 + group.efforts.length * 32 + 12
 
-    let left = panelRect.right + 4
+    let left = panelRight + 4
     if (left + FLYOUT_WIDTH > vw - margin) {
-      const flipLeft = panelRect.left - FLYOUT_WIDTH - 4
+      const flipLeft = panelLeft - FLYOUT_WIDTH - 4
       left = flipLeft >= margin ? flipLeft : Math.max(margin, vw - FLYOUT_WIDTH - margin)
     }
 
-    let top = rowRect.top - 6
+    let top = rowTop - 6
     top = Math.max(margin, Math.min(vh - estimatedHeight - margin, top))
 
     return {
@@ -467,17 +496,17 @@ export function ModelPickerPanel(props: ModelPickerPanelProps) {
       width: FLYOUT_WIDTH,
       maxHeight: vh - margin * 2,
       zIndex: 10000,
-      background: 'var(--bg-surface)',
-      borderColor: 'var(--border-strong)',
-      boxShadow: 'var(--shadow-md)',
     }
   }, [hoveredFlyout])
+
+  useTopLayerPopover(flyoutRef, Boolean(hoveredFlyout && flyoutStyle))
 
   const flyoutNode =
     hoveredFlyout && flyoutStyle
       ? createPortal(
           <div
             ref={flyoutRef}
+            {...({ popover: 'manual' } as Record<string, string>)}
             data-model-picker-portal="true"
             data-model-picker-flyout="true"
             role="menu"
@@ -486,52 +515,62 @@ export function ModelPickerPanel(props: ModelPickerPanelProps) {
             onMouseLeave={scheduleCloseFlyout}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
-            className="rounded-xl border overflow-y-auto scroller p-1.5 space-y-0.5"
+            className="council-picker-popover"
             style={flyoutStyle}
           >
             <div
-              className="px-2 py-1 text-[10.5px] font-semibold flex items-center justify-between"
-              style={{ color: 'var(--text-muted)' }}
+              className="rounded-xl border overflow-y-auto scroller p-1.5 space-y-0.5"
+              style={{
+                maxHeight: flyoutStyle.maxHeight,
+                background: 'var(--bg-surface)',
+                borderColor: 'var(--border-strong)',
+                boxShadow: 'var(--shadow-md)',
+              }}
             >
-              <span>推理强度</span>
-              <span className="truncate max-w-[84px] font-normal">
-                {hoveredFlyout.group.baseDisplayName}
-              </span>
-            </div>
-            {hoveredFlyout.group.efforts.map((opt) => {
-              const selected = isOptionSelected(opt)
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={selected}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    handleSelectOption(hoveredFlyout.group, opt)
-                  }}
-                  className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                  style={{
-                    background: selected ? 'var(--accent-soft)' : undefined,
-                  }}
-                >
-                  <span
-                    className="text-[12px] font-medium flex-1 truncate"
-                    style={{ color: selected ? 'var(--accent)' : 'var(--text-primary)' }}
+              <div
+                className="px-2 py-1 text-[10.5px] font-semibold flex items-center justify-between"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <span>推理强度</span>
+                <span className="truncate max-w-[84px] font-normal">
+                  {hoveredFlyout.group.baseDisplayName}
+                </span>
+              </div>
+              {hoveredFlyout.group.efforts.map((opt) => {
+                const selected = isOptionSelected(opt)
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={selected}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleSelectOption(hoveredFlyout.group, opt)
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: selected ? 'var(--accent-soft)' : undefined,
+                    }}
                   >
-                    {opt.label}
-                  </span>
-                  {opt.hint && (
-                    <span className="text-[10.5px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                      {opt.hint}
+                    <span
+                      className="text-[12px] font-medium flex-1 truncate"
+                      style={{ color: selected ? 'var(--accent)' : 'var(--text-primary)' }}
+                    >
+                      {opt.label}
                     </span>
-                  )}
-                  {selected && (
-                    <Check size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
-                  )}
-                </button>
-              )
-            })}
+                    {opt.hint && (
+                      <span className="text-[10.5px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {opt.hint}
+                      </span>
+                    )}
+                    {selected && (
+                      <Check size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                    )}
+                  </button>
+                )
+              })}
+            </div>
           </div>,
           portalTarget,
         )
@@ -939,9 +978,17 @@ export function ModelPickerPopover(props: ModelPickerPopoverProps) {
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current
     if (!trigger) return
-    const rect = trigger.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
+    const scale = getViewportScale()
+    const raw = trigger.getBoundingClientRect()
+    const rect = {
+      top: raw.top / scale,
+      bottom: raw.bottom / scale,
+      left: raw.left / scale,
+      right: raw.right / scale,
+      width: raw.width / scale,
+    }
+    const vw = window.innerWidth / scale
+    const vh = window.innerHeight / scale
     const margin = 8
     const width = Math.min(420, Math.max(296, vw - margin * 2))
     const desiredHeight = 380
@@ -959,6 +1006,8 @@ export function ModelPickerPopover(props: ModelPickerPopoverProps) {
 
     setCoords({ top, left, width, height })
   }, [align])
+
+  useTopLayerPopover(portalRef, Boolean(open && coords))
 
   const openPopover = () => {
     if (disabled) return
@@ -1044,6 +1093,8 @@ export function ModelPickerPopover(props: ModelPickerPopoverProps) {
       ? createPortal(
           <div
             ref={portalRef}
+            {...({ popover: 'manual' } as Record<string, string>)}
+            className="council-picker-popover"
             data-model-picker-portal="true"
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
@@ -1193,9 +1244,17 @@ export function ModelPickerCombobox(props: ModelPickerComboboxProps) {
   const updatePosition = useCallback(() => {
     const anchor = containerRef.current
     if (!anchor) return
-    const rect = anchor.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
+    const scale = getViewportScale()
+    const raw = anchor.getBoundingClientRect()
+    const rect = {
+      top: raw.top / scale,
+      bottom: raw.bottom / scale,
+      left: raw.left / scale,
+      right: raw.right / scale,
+      width: raw.width / scale,
+    }
+    const vw = window.innerWidth / scale
+    const vh = window.innerHeight / scale
     const margin = 8
     const maxW = Math.max(240, vw - margin * 2)
     const width = Math.min(maxW, Math.max(rect.width, Math.min(420, maxW)))
@@ -1214,6 +1273,8 @@ export function ModelPickerCombobox(props: ModelPickerComboboxProps) {
 
     setCoords({ top, left, width, height })
   }, [align])
+
+  useTopLayerPopover(portalRef, Boolean(open && coords))
 
   const openDropdown = useCallback(() => {
     if (disabled) return
@@ -1301,6 +1362,8 @@ export function ModelPickerCombobox(props: ModelPickerComboboxProps) {
       ? createPortal(
           <div
             ref={portalRef}
+            {...({ popover: 'manual' } as Record<string, string>)}
+            className="council-picker-popover"
             data-model-picker-portal="true"
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}

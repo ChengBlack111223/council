@@ -2331,6 +2331,29 @@ export function MessageTimeline({
     }
 
     if (msg.role === 'system' || msg.type === 'system') {
+      if (msg.kind === 'compact') {
+        return (
+          <div key={`sys-${msg.seq}-${msg.id || ''}`}>
+            {newDividerNode}
+            <div
+              data-msg-seq={msg.seq > 0 ? msg.seq : undefined}
+              className="my-3 flex justify-center"
+            >
+              <span
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] leading-snug text-center max-w-[85%] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-shadow duration-300"
+                style={
+                  isHighlighted
+                    ? { boxShadow: '0 0 0 2px var(--blue), 0 0 0 5px var(--blue-soft)' }
+                    : undefined
+                }
+              >
+                <RefreshCw size={11.5} className="shrink-0 text-[var(--text-muted)]" />
+                <span>{msg.text}</span>
+              </span>
+            </div>
+          </div>
+        )
+      }
       return (
         <div key={`sys-${msg.seq}-${msg.id || ''}`}>
           {newDividerNode}

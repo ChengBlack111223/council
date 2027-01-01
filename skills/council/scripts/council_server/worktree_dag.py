@@ -6,12 +6,14 @@ from contextlib import contextmanager
 import ctypes
 import difflib
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -105,6 +107,114 @@ def _inside(child: Path, parent: Path) -> bool:
 
 def _sanitize_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", (value or "").strip()).strip("-.")[:48] or "room"
+
+
+def _gemini_trusted_workspace_paths() -> list[Path]:
+    """Load trusted workspace paths from ~/.gemini/antigravity-cli/settings.json."""
+    settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("trustedWorkspaces")
+    if not isinstance(raw, list):
+        return []
+    out: list[Path] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            out.append(Path(item.strip()).resolve())
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return out
+
+
+def _has_confining_ancestor(candidate: Path, repo: Path | None = None) -> bool:
+    """Return True if candidate overlaps repo or sits under a .git or trusted workspace root."""
+    try:
+        cand = Path(candidate).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return True
+    if repo is not None:
+        try:
+            repo_res = Path(repo).resolve()
+        except (OSError, ValueError, RuntimeError):
+            return True
+        if cand == repo_res or _inside(cand, repo_res) or _inside(repo_res, cand):
+            return True
+    for parent in (cand, *cand.parents):
+        try:
+            if (parent / ".git").exists():
+                return True
+        except OSError:
+            continue
+    for tp in _gemini_trusted_workspace_paths():
+        if cand == tp or tp in cand.parents:
+            return True
+    return False
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Check whether path (or its nearest existing ancestor) is a writable directory."""
+    try:
+        cur = Path(path).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    target: Path | None = None
+    for cand in (cur, *cur.parents):
+        try:
+            if cand.exists():
+                target = cand
+                break
+        except OSError:
+            return False
+    if target is None or not target.is_dir():
+        return False
+    try:
+        if not os.access(target, os.W_OK | os.X_OK):
+            return False
+    except OSError:
+        return False
+    try:
+        with tempfile.NamedTemporaryFile(dir=target, prefix=".council-probe-", delete=True):
+            pass
+    except OSError:
+        return False
+    return True
+
+
+def _repo_worktree_bucket(repo: Path) -> str:
+    """Return a deterministic bucket folder name for a repository."""
+    repo_path = Path(repo)
+    canon = os.path.normcase(os.path.realpath(str(repo_path)))
+    digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:8]
+    return f"{_sanitize_name(repo_path.name)[:24]}-{digest}"
+
+
+def external_worktrees_root(repo: Path) -> Path:
+    """Select a writable, non-confining root directory for external Git worktrees."""
+    override = (os.environ.get("COUNCIL_WORKTREES_DIR") or "").strip()
+    if override:
+        return Path(override).resolve()
+    home_base = (council_home() / "worktrees").resolve()
+    repo_res = Path(repo).resolve()
+    sibling_base = (repo_res.parent / ".council-worktrees").resolve() if repo_res.parent != repo_res else None
+    custom_home = bool(os.environ.get("COUNCIL_HOME") or os.environ.get("JURY_HOME"))
+    public_env = os.environ.get("PUBLIC")
+    public_base = (
+        (Path(public_env) / "CouncilWorktrees").resolve()
+        if (WINDOWS and not custom_home and public_env)
+        else None
+    )
+    for cand in (home_base, sibling_base, public_base):
+        if cand is None:
+            continue
+        if not _has_confining_ancestor(cand, repo_res) and _is_dir_writable(cand):
+            return cand
+    return home_base
 
 
 def _unlink_lock(lock_path: Path, retries: int = 50) -> None:
@@ -320,8 +430,10 @@ def build_dag_waves(steps: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return waves
 
 
-def _worktree_path(room_id: str, step_index: int) -> Path:
+def _worktree_path(room_id: str, step_index: int, repo: Path | None = None) -> Path:
     safe = _sanitize_name(room_id)
+    if repo is not None:
+        return (external_worktrees_root(repo) / _repo_worktree_bucket(repo) / f"{safe}-step-{step_index}").resolve()
     return (council_home() / "worktrees" / f"{safe}-step-{step_index}").resolve()
 
 
@@ -456,7 +568,7 @@ class WorktreeDagExecutor:
                     step["status"] = "skipped"
                     failed_steps.add(idx)
                     continue
-                wt_path = _worktree_path(self.room_id, idx)
+                wt_path = _worktree_path(self.room_id, idx, repo=repo)
                 branch = _branch_name(self.room_id, idx)
                 if _inside(wt_path, repo) or _inside(repo, wt_path):
                     raise WorktreeError(f"Worktree path {wt_path} overlaps repository {repo}.")
@@ -654,23 +766,79 @@ def _ensure_exclude_entry(repo: Path, entry: str = ".council-worktrees/") -> Non
     exclude_path.write_text(f"{existing}{prefix}{norm_entry}\n", encoding="utf-8")
 
 
+def _find_branch_worktree(repo: Path, branch: str) -> Path | None:
+    """Return the resolved worktree path currently checking out branch, or None."""
+    target = (branch or "").strip()
+    if not target:
+        return None
+    if target.startswith("refs/heads/"):
+        target = target[len("refs/heads/"):]
+    target_ref = f"refs/heads/{target}"
+    proc = _run_git(repo, "worktree", "list", "--porcelain", check=False)
+    if proc.returncode != 0:
+        return None
+    cur_wt: str | None = None
+    cur_branch: str | None = None
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur_wt and cur_branch == target_ref:
+                return Path(cur_wt).resolve()
+            cur_wt = None
+            cur_branch = None
+            continue
+        if line.startswith("worktree "):
+            cur_wt = line[len("worktree "):].strip()
+        elif line.startswith("branch "):
+            cur_branch = line[len("branch "):].strip()
+    if cur_wt and cur_branch == target_ref:
+        return Path(cur_wt).resolve()
+    return None
+
+
 def ensure_member_worktree(
     workspace: Path,
     room_id: str,
     member_id: str,
     handle: str = "",
 ) -> dict[str, Any]:
-    """Create or reuse a persistent Git worktree and branch for a room member."""
+    """Create or reuse a persistent external Git worktree and branch for a room member."""
     repo = git_root(Path(workspace))
     room_slug = _sanitize_name(room_id)
     mem_slug = _sanitize_name(handle or member_id)
     mem_dir_slug = _sanitize_name(member_id)
     branch = f"council/{room_slug}/{mem_slug}"
-    wt_path = (repo / ".council-worktrees" / room_slug / mem_dir_slug).resolve()
-    _ensure_exclude_entry(repo)
+    wt_root = external_worktrees_root(repo)
+    wt_path = (wt_root / _repo_worktree_bucket(repo) / room_slug / mem_dir_slug).resolve()
 
     if wt_path.is_dir() and (wt_path / ".git").exists():
         return {"worktree_path": str(wt_path), "worktree_branch": branch, "created": False}
+
+    existing_wt = _find_branch_worktree(repo, branch)
+    legacy_wt = (repo / ".council-worktrees" / room_slug / mem_dir_slug).resolve()
+    if existing_wt is not None:
+        if (
+            existing_wt.is_dir()
+            and (existing_wt / ".git").exists()
+            and not _inside(existing_wt, repo)
+            and not _has_confining_ancestor(existing_wt.parent, repo)
+        ):
+            return {"worktree_path": str(existing_wt), "worktree_branch": branch, "created": False}
+        if existing_wt != repo:
+            if existing_wt.is_dir() and (existing_wt / ".git").exists():
+                try:
+                    auto_commit_member_worktree(
+                        existing_wt,
+                        message="Council: auto-save before migrating worktree",
+                    )
+                except Exception:
+                    pass
+            _cleanup_worktree(repo, existing_wt)
+            for parent_dir in (legacy_wt.parent, repo / ".council-worktrees", existing_wt.parent):
+                try:
+                    parent_dir.rmdir()
+                except OSError:
+                    pass
 
     _run_git(repo, "worktree", "prune", check=False)
     wt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -706,25 +874,34 @@ def _resolve_compare_member_dir(
     *,
     existing_path: str | None = None,
     taken_paths: set[str] | None = None,
+    compare_root: Path | None = None,
+    reject_confining_for: Path | None = None,
 ) -> Path:
-    """Resolve the per-member compare directory under <workspace>/council-compare/<room>/<member>/."""
-    compare_root = (Path(workspace) / COMPARE_ROOT_DIR).resolve()
+    """Resolve the per-member compare directory under compare_root (default <workspace>/council-compare/<room>/<member>/)."""
+    root = compare_root.resolve() if compare_root is not None else (Path(workspace) / COMPARE_ROOT_DIR).resolve()
     if existing_path:
         try:
             existing_resolved = Path(existing_path).resolve()
-            if existing_resolved != compare_root and _inside(existing_resolved, compare_root):
+            if (
+                existing_resolved != root
+                and _inside(existing_resolved, root)
+                and (
+                    reject_confining_for is None
+                    or not _has_confining_ancestor(existing_resolved.parent, reject_confining_for)
+                )
+            ):
                 return existing_resolved
         except OSError:
             pass
     room_dir = _safe_display_dir_name(room_id, "room")
     base_name = _safe_display_dir_name(display_name, _sanitize_name(member_id))
-    cand = (compare_root / room_dir / base_name).resolve()
+    cand = (root / room_dir / base_name).resolve()
     taken_norm = {os.path.normcase(os.path.realpath(p)) for p in (taken_paths or set()) if p}
     if os.path.normcase(os.path.realpath(str(cand))) in taken_norm:
         suffix = f"-{_sanitize_name(member_id)[-4:]}"
         max_base = max(1, 48 - len(suffix))
         alt_base = f"{base_name[:max_base].rstrip('.- ')}{suffix}"
-        cand = (compare_root / room_dir / alt_base).resolve()
+        cand = (root / room_dir / alt_base).resolve()
     return cand
 
 
@@ -737,10 +914,11 @@ def ensure_compare_workspace(
     display_name: str = "",
     existing_path: str | None = None,
     taken_paths: set[str] | None = None,
+    external_for_confinement: bool = False,
 ) -> dict[str, Any]:
     """Create or reuse an isolated Option A compare workspace for a member."""
     ws = Path(workspace).resolve()
-    target_path = _resolve_compare_member_dir(
+    default_path = _resolve_compare_member_dir(
         ws,
         room_id,
         member_id,
@@ -748,9 +926,24 @@ def ensure_compare_workspace(
         existing_path=existing_path,
         taken_paths=taken_paths,
     )
+    if external_for_confinement and (is_git_repo_with_head(ws) or _has_confining_ancestor(default_path, ws)):
+        ext_cmp_root = (external_worktrees_root(ws) / "compare" / _repo_worktree_bucket(ws)).resolve()
+        target_path = _resolve_compare_member_dir(
+            ws,
+            room_id,
+            member_id,
+            display_name or handle or member_id,
+            existing_path=existing_path,
+            taken_paths=taken_paths,
+            compare_root=ext_cmp_root,
+            reject_confining_for=ws,
+        )
+    else:
+        target_path = default_path
     if is_git_repo_with_head(ws):
         repo = git_root(ws)
-        _ensure_exclude_entry(repo, f"{COMPARE_ROOT_DIR}/")
+        if _inside(target_path, repo):
+            _ensure_exclude_entry(repo, f"{COMPARE_ROOT_DIR}/")
         branch = f"council/compare-{_sanitize_name(room_id)}/{_sanitize_name(handle or member_id)}"
         if target_path.is_dir() and (target_path / ".git").exists():
             return {
@@ -761,6 +954,45 @@ def ensure_compare_workspace(
                 "compare_dir": str(target_path),
                 "created": False,
             }
+        if external_for_confinement:
+            existing_wt = _find_branch_worktree(repo, branch)
+            if existing_wt is not None:
+                if (
+                    existing_wt.is_dir()
+                    and (existing_wt / ".git").exists()
+                    and not _inside(existing_wt, repo)
+                    and not _has_confining_ancestor(existing_wt.parent, repo)
+                ):
+                    if existing_wt != target_path:
+                        return {
+                            "kind": "worktree",
+                            "path": str(existing_wt),
+                            "worktree_path": str(existing_wt),
+                            "worktree_branch": branch,
+                            "compare_dir": str(existing_wt),
+                            "created": False,
+                        }
+                elif _inside(existing_wt, repo) or _has_confining_ancestor(existing_wt.parent, repo):
+                    if existing_wt != repo:
+                        if existing_wt.is_dir() and (existing_wt / ".git").exists():
+                            try:
+                                auto_commit_member_worktree(
+                                    existing_wt,
+                                    message="Council: auto-save before migrating worktree",
+                                )
+                            except Exception:
+                                pass
+                        _cleanup_worktree(repo, existing_wt)
+                        for parent_dir in (existing_wt.parent, repo / COMPARE_ROOT_DIR):
+                            try:
+                                parent_dir.rmdir()
+                            except OSError:
+                                pass
+                        if existing_wt.parent.parent.name in (COMPARE_ROOT_DIR, ".council-worktrees"):
+                            try:
+                                existing_wt.parent.parent.rmdir()
+                            except OSError:
+                                pass
         _run_git(repo, "worktree", "prune", check=False)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         branch_commit = _run_git(repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", check=False)

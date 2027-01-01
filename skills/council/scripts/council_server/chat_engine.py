@@ -40,6 +40,10 @@ MAX_FILE_VIEW_BYTES = 256 * 1024
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 AUTO_CHECKPOINT_THROTTLE_SEC = 45.0
 MAX_DELEGATION_HOPS = 4
+AUTO_COMPACT_RATIO = 0.80
+AUTO_COMPACT_FALLBACK_TOKENS = 180_000
+MAX_AUTO_COMPACT_SNAPSHOTS = 6
+COMPACT_EMERGENCY_BUDGET_CHARS = 6000
 VALID_ROUTING_MODES = ("board", "compare")
 VALID_PRESENCE_DISPATCH = ("lead", "roundtable")
 VALID_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -1523,22 +1527,27 @@ class ChatEngine:
                 return (empty, lambda: None) if _defer_side_effects else empty
             roster.ensure_member_board_fields(members)
             prev_health = str(live_member.get("health_state") or "ok")
-            failures = int(live_member.get("consecutive_failures") or 0) + 1
-            live_member["consecutive_failures"] = failures
-            live_member["last_error_kind"] = cause
-            if cause == "context_full":
-                live_member["session_id"] = None
-                live_member["session_cwd"] = None
-            now = time.time()
-            if cause == "usage_limit":
-                live_member["health_state"] = "cooldown"
-                live_member["cooldown_until"] = resets_at if (resets_at and resets_at > now) else (now + 600.0)
-            elif cause in ("auth", "model_unavailable", "context_full") or failures >= 2:
-                live_member["health_state"] = "failing"
-                live_member["cooldown_until"] = None
-            new_health = str(live_member.get("health_state") or "ok")
+            if cause == "config_error":
+                failures = int(live_member.get("consecutive_failures") or 0)
+                live_member["last_error_kind"] = "config_error"
+                new_health = prev_health
+            else:
+                failures = int(live_member.get("consecutive_failures") or 0) + 1
+                live_member["consecutive_failures"] = failures
+                live_member["last_error_kind"] = cause
+                if cause == "context_full":
+                    live_member["session_id"] = None
+                    live_member["session_cwd"] = None
+                now = time.time()
+                if cause == "usage_limit":
+                    live_member["health_state"] = "cooldown"
+                    live_member["cooldown_until"] = resets_at if (resets_at and resets_at > now) else (now + 600.0)
+                elif cause in ("auth", "model_unavailable", "context_full") or failures >= 2:
+                    live_member["health_state"] = "failing"
+                    live_member["cooldown_until"] = None
+                new_health = str(live_member.get("health_state") or "ok")
             handle = str(live_member.get("handle") or member_name or mid)
-            if new_health in ("cooldown", "failing") and (new_health != prev_health or prev_health == "ok"):
+            if cause != "config_error" and new_health in ("cooldown", "failing") and (new_health != prev_health or prev_health == "ok"):
                 if new_health == "cooldown":
                     reset_hhmm = datetime.fromtimestamp(float(live_member["cooldown_until"])).strftime("%H:%M")
                     notice_text = (
@@ -1626,6 +1635,209 @@ class ChatEngine:
                 lines.append("  Error: " + roster._clip(" ".join(err.split()), 240))
             chunks.append("\n".join(lines))
         return roster._clip("\n".join(chunks), max_chars) if chunks else ""
+
+    @staticmethod
+    def _should_proactive_compact(member: dict[str, Any], prov: dict[str, Any]) -> tuple[bool, str]:
+        usage = member.get("usage") if isinstance(member.get("usage"), dict) else {}
+        raw_used = usage.get("context_used")
+        if not isinstance(raw_used, (int, float)) or isinstance(raw_used, bool) or raw_used <= 0:
+            return False, ""
+        ctx_used = float(raw_used)
+        raw_win = usage.get("context_window")
+        if not isinstance(raw_win, (int, float)) or isinstance(raw_win, bool) or raw_win <= 0:
+            caps = prov.get("capabilities") if isinstance(prov.get("capabilities"), dict) else {}
+            raw_win = caps.get("context_window")
+        if isinstance(raw_win, (int, float)) and not isinstance(raw_win, bool) and raw_win > 0:
+            ratio = ctx_used / float(raw_win)
+            if ratio >= AUTO_COMPACT_RATIO:
+                return True, f"上下文占用达 {int(round(ratio * 100.0))}%"
+            return False, ""
+        if ctx_used >= AUTO_COMPACT_FALLBACK_TOKENS:
+            return True, f"上下文占用达 {int(round(ctx_used)):,} tokens"
+        return False, ""
+
+    def _append_compact_snapshot_to_memory(
+        self,
+        ws: Path,
+        room_id: str,
+        handle: str,
+        snapshot_body: str,
+        *,
+        lock_held: bool = False,
+    ) -> None:
+        clean_body = (snapshot_body or "").strip()
+        if not clean_body:
+            return
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        new_section = f"## Auto-Compact Snapshot ({stamp} · @{handle})\n{clean_body}"
+        cm = nullcontext() if lock_held else worktree_dag.workspace_lock(ws, room_id=room_id, timeout=10.0)
+        try:
+            with cm:
+                _, mem_path = _confine_workspace_path(ws, ".council/memory.md")
+                mem_path.parent.mkdir(parents=True, exist_ok=True)
+                existing = (
+                    mem_path.read_text(encoding="utf-8", errors="replace")
+                    if mem_path.is_file()
+                    else "# Project Memory\n"
+                )
+                parts = re.split(r"(?m)^(?=## )", existing)
+                tagged: list[tuple[bool, str]] = []
+                for part in parts:
+                    if not part:
+                        continue
+                    is_auto = part.startswith("## Auto-Compact Snapshot (")
+                    tagged.append((is_auto, part.strip("\r\n")))
+                if not tagged:
+                    tagged.append((False, "# Project Memory"))
+                tagged.append((True, new_section))
+                auto_indices = [idx for idx, (is_auto, _txt) in enumerate(tagged) if is_auto]
+                overflow = len(auto_indices) - MAX_AUTO_COMPACT_SNAPSHOTS
+                if overflow > 0:
+                    drop = set(auto_indices[:overflow])
+                    tagged = [item for idx, item in enumerate(tagged) if idx not in drop]
+                rendered = "\n\n".join(txt for _is_auto, txt in tagged if txt.strip()) + "\n"
+                mem_path.write_text(rendered, encoding="utf-8")
+        except (worktree_dag.WorktreeError, OSError, EngineError):
+            return
+
+    def _compact_member_context(
+        self,
+        room_id: str,
+        member_id: str,
+        *,
+        reason: str,
+        channel: str = "group",
+        lock_held: bool = False,
+        budget_cap: int | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        # Strictly read recent private logs outside _room_lock.
+        try:
+            logs_res = self.get_member_logs(room_id, member_id, limit=5)
+            log_summary = self._format_private_log_summary(list(logs_res.get("logs") or []), max_chars=2500)
+        except EngineError:
+            log_summary = ""
+
+        notice_msg: dict[str, Any] | None = None
+        handoff_digest = ""
+        memory_snapshot = ""
+        ws_str: str | None = None
+        handle = member_id
+        with self._get_room_lock(room_id):
+            room = self._load_v2(room_id)
+            members = room.get("members") or []
+            roster.ensure_member_board_fields(members)
+            live_member = roster.find_member(members, member_id)
+            if not live_member or live_member.get("removed"):
+                return None, ""
+            ws_str = room.get("workspace")
+            handle = str(live_member.get("handle") or live_member.get("name") or member_id)
+            task_text = str(room.get("task") or "").strip()
+            all_msgs = [m for m in (room.get("messages") or []) if isinstance(m, dict)]
+
+            human_msgs = [
+                m for m in all_msgs
+                if m.get("role") == "human" and str(m.get("text") or "").strip()
+            ][-3:]
+            key_msgs = [
+                m for m in all_msgs
+                if (
+                    str(m.get("signal") or "").strip().lower() in ("milestone", "blocker", "steer")
+                    or m.get("kind") == "judge"
+                )
+                and str(m.get("text") or "").strip()
+            ][-6:]
+
+            mem_parts: list[str] = []
+            if task_text:
+                mem_parts.append(f"**任务**：{roster._clip(' '.join(task_text.split()), 600)}")
+            if human_msgs:
+                mem_parts.append(
+                    "**近期人类指令**：\n"
+                    + "\n".join(
+                        f"- #{m.get('seq', '?')}: {roster._clip(' '.join(str(m.get('text') or '').split()), 400)}"
+                        for m in human_msgs
+                    )
+                )
+            if key_msgs:
+                lines = []
+                for m in key_msgs:
+                    tag = "裁判" if m.get("kind") == "judge" else str(m.get("signal") or "note")
+                    lines.append(
+                        f"- #{m.get('seq', '?')} [{tag}]: {roster._clip(' '.join(str(m.get('text') or '').split()), 350)}"
+                    )
+                mem_parts.append("**关键结论与信号**：\n" + "\n".join(lines))
+            if log_summary:
+                mem_parts.append(f"**成员近期进展**：\n{roster._clip(log_summary, 700)}")
+            memory_snapshot = roster._clip("\n\n".join(mem_parts), 1800) if mem_parts else ""
+
+            eff_budget = min(int(budget_cap), 7500) if budget_cap is not None else 7500
+            digest_sections: list[str] = []
+            if task_text:
+                digest_sections.append(f"### Room Task\n{roster._clip(task_text, 1200)}")
+            if human_msgs:
+                digest_sections.append(
+                    "### Key Human Directives\n"
+                    + "\n".join(
+                        f"- #{m.get('seq', '?')}: {roster._clip(' '.join(str(m.get('text') or '').split()), 400)}"
+                        for m in human_msgs
+                    )
+                )
+            if key_msgs:
+                digest_sections.append(
+                    "### Milestones / Blockers / Decisions\n"
+                    + "\n".join(
+                        f"- #{m.get('seq', '?')} [{m.get('kind') if m.get('kind') == 'judge' else m.get('signal')}]: "
+                        f"{roster._clip(' '.join(str(m.get('text') or '').split()), 350)}"
+                        for m in key_msgs
+                    )
+                )
+            board_catchup = roster.compute_catchup(
+                all_msgs,
+                members,
+                since_seq=0,
+                budget_chars=eff_budget,
+                channel=channel if channel.startswith("dm:") else "group",
+            )
+            if board_catchup:
+                digest_sections.append(f"### Recent Board History\n{board_catchup}")
+            if log_summary:
+                digest_sections.append(f"### Your Recent Private Turns\n{log_summary}")
+            max_handoff = int(budget_cap) if budget_cap is not None else 10000
+            handoff_digest = roster._clip("\n\n".join(digest_sections), max_handoff) if digest_sections else ""
+
+            live_member["session_id"] = None
+            live_member["session_cwd"] = None
+            live_member["last_seen_seq"] = 0
+            live_member["catchup_digest"] = handoff_digest
+            live_member["catchup_chars"] = len(handoff_digest)
+            live_member["catchup_delivered"] = False
+            live_member["compaction_count"] = int(live_member.get("compaction_count") or 0) + 1
+            if isinstance(live_member.get("usage"), dict):
+                live_member["usage"]["context_used"] = 0
+
+            notice_msg = self._append_message(
+                room,
+                role="system",
+                kind="compact",
+                channel=channel,
+                wake_member_ids=[],
+                member_id=member_id,
+                member_name=live_member.get("name") or handle,
+                text=f"@{handle} {reason}，已自动归档关键摘要到 .council/memory.md 并重置会话无感续跑。",
+            )
+            self._save_v2(room_id, room)
+
+        if ws_str and Path(ws_str).is_dir() and memory_snapshot:
+            self._append_compact_snapshot_to_memory(
+                Path(ws_str),
+                room_id,
+                handle,
+                memory_snapshot,
+                lock_held=lock_held,
+            )
+        if notice_msg is not None:
+            self._emit("message_created", room_id, {"message": notice_msg})
+        return notice_msg, handoff_digest
 
     def switch_member_model(self, room_id: str, member_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -4378,6 +4590,7 @@ class ChatEngine:
         member_compare_dir: str | None = None
         member_handle = str(member.get("handle") or member.get("name") or mid)
         member_display_name = str(member.get("name") or member_handle)
+        member_driver_id = str(member.get("driver_id") or "")
         existing_compare_path: str | None = None
         taken_compare_paths: set[str] = set()
         need_compare_ws = False
@@ -4390,6 +4603,7 @@ class ChatEngine:
             pre_ws = Path(room_pre["workspace"]) if room_pre.get("workspace") else None
             member_handle = str(lm_pre.get("handle") or lm_pre.get("name") or mid)
             member_display_name = str(lm_pre.get("name") or member_handle)
+            member_driver_id = str(lm_pre.get("driver_id") or "")
             existing_compare_path = str(lm_pre.get("compare_dir") or lm_pre.get("worktree_path") or "") or None
             taken_compare_paths = {
                 str(m.get("compare_dir") or m.get("worktree_path") or "")
@@ -4465,6 +4679,7 @@ class ChatEngine:
                             display_name=member_display_name,
                             existing_path=existing_compare_path,
                             taken_paths=taken_compare_paths,
+                            external_for_confinement=(member_driver_id.lower() in ("gemini", "agy")),
                         )
                 member_wt_path = Path(str(cmp_info["path"]))
                 member_wt_branch = str(cmp_info.get("worktree_branch") or "") or None
@@ -4586,6 +4801,7 @@ class ChatEngine:
             member_name = live_member["name"]
             model = live_member.get("model") or prov.get("default_model")
             effort = live_member.get("effort")
+            live_member_snap = copy.deepcopy(live_member)
 
         accumulated_text: list[str] = []
         accumulated_steps: list[dict[str, Any]] = []
@@ -4680,10 +4896,69 @@ class ChatEngine:
                 })
 
             need_ws_lock = bool(ws and ws.is_dir() and not read_only and not in_dedicated_worktree and not workspace_lock_held)
+            room_ws_lock_held = bool(
+                workspace_lock_held
+                or (
+                    need_ws_lock
+                    and ws is not None
+                    and room_ws is not None
+                    and os.path.normcase(os.path.realpath(str(ws))) == os.path.normcase(os.path.realpath(str(room_ws)))
+                )
+            )
             before_snap = None
             diff_data = None
             auto_cp: dict[str, Any] | None = None
             attempted_resume = bool(session_id)
+            compacted_this_turn = False
+            if session_id and not force_cold and not is_non_mutating_meta:
+                need_compact, compact_reason = self._should_proactive_compact(live_member_snap, prov)
+                if need_compact:
+                    on_step({
+                        "id": "auto-compact",
+                        "kind": "status",
+                        "tool": "auto_compact",
+                        "text": f"{compact_reason}，正在自动归档摘要并开启新会话...",
+                        "state": "run",
+                    })
+                    self._compact_member_context(
+                        room_id,
+                        mid,
+                        reason=compact_reason,
+                        channel=channel,
+                        lock_held=workspace_lock_held,
+                    )
+                    with self._get_room_lock(room_id):
+                        room_c = self._load_v2(room_id)
+                        lm_c = roster.find_member(room_c.get("members") or [], mid)
+                        if lm_c:
+                            system_prompt, prompt = self._build_turn_prompt(
+                                room_c,
+                                lm_c,
+                                channel=channel,
+                                extra_context=extra_context,
+                                force_cold=force_cold,
+                                force_full_transcript=True,
+                                prompt_mode=prompt_mode,
+                                prompt_override=prompt_override,
+                                turn_info=turn_info,
+                                wake_reason=eff_wake_reason,
+                                pending_mentions=pending_mentions,
+                                active_member_ids=active_ids_snap,
+                                compare_dir=(member_compare_dir if (need_compare_ws and not read_only) else None),
+                                read_only=read_only,
+                                workspace_scope=ws_scope,
+                                dangerous_command_guard=danger_guard,
+                            )
+                    session_id = None
+                    attempted_resume = False
+                    compacted_this_turn = True
+                    on_step({
+                        "id": "auto-compact",
+                        "kind": "status",
+                        "tool": "auto_compact",
+                        "text": "已完成自动归档并重置会话，无感续跑中",
+                        "state": "ok",
+                    })
             try:
                 q_cm = self._acquire_room_ws_queue(room_id, ws, token, on_step=on_step) if need_ws_lock else nullcontext()
                 lock_cm = (
@@ -4739,9 +5014,102 @@ class ChatEngine:
                             attachments=turn_attachments or None,
                             dangerous_command_guard=danger_guard,
                         )
-                        # Stale-session resilience: if --resume failed with empty/error reply, clear session and retry once fresh.
+                        err_cls = (
+                            self._classify_error_safe(
+                                prov["id"],
+                                str(res.get("error") or ""),
+                                res.get("error_classification"),
+                            )
+                            if (not res.get("ok") and not token.is_cancelled)
+                            else {}
+                        )
+                        # Reactive context_full recovery: archive digest to memory.md, reset session, retry once fresh.
                         if (
+                            not res.get("ok")
+                            and not token.is_cancelled
+                            and err_cls.get("cause") == "context_full"
+                            and not compacted_this_turn
+                            and not is_non_mutating_meta
+                        ):
+                            compacted_this_turn = True
+                            on_step({
+                                "id": "auto-compact",
+                                "kind": "status",
+                                "tool": "auto_compact",
+                                "text": "上下文窗口已满，正在自动归档摘要并重置会话重试...",
+                                "state": "run",
+                            })
+                            self._compact_member_context(
+                                room_id,
+                                mid,
+                                reason="上下文窗口已满",
+                                channel=channel,
+                                lock_held=room_ws_lock_held,
+                                budget_cap=COMPACT_EMERGENCY_BUDGET_CHARS,
+                            )
+                            with self._get_room_lock(room_id):
+                                room_r = self._load_v2(room_id)
+                                lm_r = roster.find_member(room_r.get("members") or [], mid)
+                                if lm_r:
+                                    lm_r_copy = {
+                                        **lm_r,
+                                        "catchup_budget_chars": min(
+                                            int(lm_r.get("catchup_budget_chars") or roster.DEFAULT_CATCHUP_BUDGET),
+                                            COMPACT_EMERGENCY_BUDGET_CHARS,
+                                        ),
+                                    }
+                                    system_prompt, prompt = self._build_turn_prompt(
+                                        room_r,
+                                        lm_r_copy,
+                                        channel=channel,
+                                        extra_context=extra_context,
+                                        force_cold=force_cold,
+                                        force_full_transcript=True,
+                                        prompt_mode=prompt_mode,
+                                        prompt_override=prompt_override,
+                                        turn_info=turn_info,
+                                        wake_reason=eff_wake_reason,
+                                        pending_mentions=pending_mentions,
+                                        active_member_ids=active_ids_snap,
+                                        compare_dir=(member_compare_dir if (need_compare_ws and not read_only) else None),
+                                        read_only=read_only,
+                                        workspace_scope=ws_scope,
+                                        dangerous_command_guard=danger_guard,
+                                    )
+                            with self._lock:
+                                accumulated_text.clear()
+                                turn_state["thinking_chunks"].clear()
+                                accumulated_steps.clear()
+                            on_step({
+                                "id": "auto-compact",
+                                "kind": "status",
+                                "tool": "auto_compact",
+                                "text": "已完成自动归档并重置会话，无感续跑中",
+                                "state": "ok",
+                            })
+                            session_id = None
+                            attempted_resume = False
+                            res = self._turn_runner(
+                                prov,
+                                prompt=prompt,
+                                system_prompt=system_prompt,
+                                model=model,
+                                effort=effort,
+                                session_id=None,
+                                workspace=ws,
+                                cli_cwd=eff_cli_cwd,
+                                read_only=read_only,
+                                cancel_token=token,
+                                on_delta=on_delta,
+                                on_step=on_step,
+                                on_usage=on_usage,
+                                attachments=turn_attachments or None,
+                                dangerous_command_guard=danger_guard,
+                            )
+                        # Stale-session resilience: if --resume failed with empty/error reply, clear session and retry once fresh.
+                        elif (
                             attempted_resume
+                            and not compacted_this_turn
                             and not token.is_cancelled
                             and (not res.get("ok") or not (res.get("text") or "").strip())
                         ):

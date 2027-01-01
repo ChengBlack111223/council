@@ -131,7 +131,7 @@ const API_TEMPLATES: QuickTemplate[] = [
   { name: 'Ollama (本地)', base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5-coder:7b', kind: 'openai_api' },
 ]
 
-const BUILTIN_ORDER = ['gemini', 'codex', 'codebuddy', 'claude']
+const BUILTIN_ORDER = ['gemini', 'codex', 'codebuddy', 'opencode', 'claude']
 
 const DEFAULT_NOTIFICATIONS: DesktopNotificationPrefs = {
   enabled: true,
@@ -283,6 +283,22 @@ function ProviderBadge({ provider }: { provider: ProviderSpec }) {
         aria-hidden="true"
       >
         <CompanyIcon company="tencent" iconSlug="codebuddy" size={22} />
+      </div>
+    )
+  }
+
+  if (id === 'opencode') {
+    return (
+      <div
+        className="w-10 h-10 rounded-xl shrink-0 flex items-center justify-center border"
+        style={{
+          background: 'var(--bg-elevated)',
+          borderColor: 'var(--border-strong)',
+          color: 'var(--text-primary)',
+        }}
+        aria-hidden="true"
+      >
+        <CompanyIcon company="other" iconSlug="opencode" size={22} />
       </div>
     )
   }

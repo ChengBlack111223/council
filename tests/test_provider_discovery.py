@@ -473,13 +473,18 @@ class TestSettingsLocksEngineAndFixes(_IsolatedHomeTestCase):
     def test_strict_scanned_only_cli_exposure(self) -> None:
         reg = providers.ProviderRegistry(store_path=self.home / "providers.json")
 
-        # 1) codebuddy not installed -> models == [] and models_scanned is False.
-        with mock.patch("shutil.which", return_value=None):
+        # 1) codebuddy/opencode not installed -> models == [] and models_scanned is False.
+        with mock.patch("shutil.which", return_value=None), mock.patch.object(
+            providers, "_opencode_desktop_paths", return_value=[]
+        ):
             provs = {p["id"]: p for p in reg.list_providers(refresh=True)}
         self.assertEqual(provs["codebuddy"]["models"], [])
         self.assertFalse(provs["codebuddy"]["models_scanned"])
+        self.assertEqual(provs["opencode"]["models"], [])
+        self.assertFalse(provs["opencode"]["models_scanned"])
 
         # 2) codebuddy installed + signed in, empty --help -> models == [] and models_scanned is False.
+        #    opencode installed + signed out -> models == [] and models_scanned is False.
         #    gemini installed + scan error (not signed out) -> status_text reports "Scan failed: ...".
         #    claude / codex signed out -> models == [] and models_scanned is False.
         def fake_resolve(pid: str, override: str | None = None) -> list[str]:
@@ -491,6 +496,12 @@ class TestSettingsLocksEngineAndFixes(_IsolatedHomeTestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"2.189.0\n", b"")
             if cmd == ["codebuddy", "--help"]:
                 return subprocess.CompletedProcess(cmd, 0, b"Usage: codebuddy\n", b"")
+            if cmd == ["opencode", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, b"opencode v2.7.0\n", b"")
+            if cmd == ["opencode", "auth", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, b"No credentials configured\n", b"")
+            if cmd == ["opencode", "models"]:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
             if cmd == ["gemini", "--version"]:
                 return subprocess.CompletedProcess(cmd, 0, b"1.0.0\n", b"")
             if cmd == ["gemini", "models"]:
@@ -512,6 +523,9 @@ class TestSettingsLocksEngineAndFixes(_IsolatedHomeTestCase):
 
         self.assertEqual(provs["codebuddy"]["models"], [])
         self.assertFalse(provs["codebuddy"]["models_scanned"])
+        self.assertEqual(provs["opencode"]["models"], [])
+        self.assertFalse(provs["opencode"]["models_scanned"])
+        self.assertFalse(provs["opencode"]["signed_in"])
         self.assertEqual(provs["gemini"]["models"], [])
         self.assertFalse(provs["gemini"]["models_scanned"])
         self.assertIn("Scan failed: boom upstream error", provs["gemini"]["status_text"])
@@ -532,6 +546,12 @@ class TestSettingsLocksEngineAndFixes(_IsolatedHomeTestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"2.189.0\n", b"")
             if cmd == ["codebuddy", "--help"]:
                 return subprocess.CompletedProcess(cmd, 0, cb_help.encode("utf-8"), b"")
+            if cmd == ["opencode", "--version"]:
+                return subprocess.CompletedProcess(cmd, 0, b"opencode v2.7.0\n", b"")
+            if cmd == ["opencode", "auth", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, b"OpenCode        Personal        stored\n", b"")
+            if cmd == ["opencode", "models"]:
+                return subprocess.CompletedProcess(cmd, 0, b"opencode-go/deepseek-v4.1-flash\n", b"")
             if cmd == ["gemini", "--version"]:
                 return subprocess.CompletedProcess(cmd, 0, b"1.0.0\n", b"")
             if cmd == ["gemini", "models"]:
@@ -553,6 +573,9 @@ class TestSettingsLocksEngineAndFixes(_IsolatedHomeTestCase):
 
         self.assertEqual(provs_live["codebuddy"]["models"], ["only-live-model"])
         self.assertTrue(provs_live["codebuddy"]["models_scanned"])
+        self.assertEqual(provs_live["opencode"]["models"], ["opencode-go/deepseek-v4.1-flash"])
+        self.assertTrue(provs_live["opencode"]["models_scanned"])
+        self.assertTrue(provs_live["opencode"]["signed_in"])
         self.assertFalse(provs_live["gemini"]["signed_in"])
         self.assertEqual(provs_live["gemini"]["models"], [])
         self.assertFalse(provs_live["gemini"]["models_scanned"])
